@@ -1,0 +1,5 @@
+/target/
+/mnist-work/
+__pycache__/
+/mnist-cnn-work/
+/upstream/pytorch/
