@@ -2,6 +2,9 @@ name: CI
 
 on: [push, pull_request, workflow_dispatch]
 
+env:
+  CARGOTORCH_CI_RUST: '1.96.0'
+
 jobs:
   rust:
     runs-on: ${{ matrix.os }}
@@ -11,20 +14,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install "$CARGOTORCH_CI_RUST" --profile minimal --component rustfmt --component clippy
       - name: Check formatting
-        run: cargo +stable fmt --check
+        run: cargo "+$CARGOTORCH_CI_RUST" fmt --check
       - name: Lint
-        run: cargo +stable clippy --locked --all-targets -- -D warnings
+        run: cargo "+$CARGOTORCH_CI_RUST" clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: cargo +stable test --locked --all-targets
+        run: cargo "+$CARGOTORCH_CI_RUST" test --locked --all-targets
 
   checkpoint1:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install "$CARGOTORCH_CI_RUST" --profile minimal
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -34,7 +37,7 @@ jobs:
           python -m pip install PyYAML==6.0.3
       - name: Build the dispatcher and record the schema inventory
         run: |
-          cargo +stable build --locked --example checkpoint1
+          cargo "+$CARGOTORCH_CI_RUST" build --locked --example checkpoint1
           mkdir -p target/checkpoint1
           python scripts/operator_coverage.py --manifest target/checkpoint1/schemas.json
       - name: Check PyTorch parity and fallback
