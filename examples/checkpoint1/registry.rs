@@ -4,10 +4,20 @@ pub(super) fn lookup(name: &str) -> Option<super::Kernel> {
     match name {
         // add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor
         "aten::add.Tensor" => Some(super::Kernel::Add),
+        // add.out(Tensor self, Tensor other, *, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)
+        "aten::add.out" => Some(super::Kernel::AddOut),
+        // add_.Tensor(Tensor(a!) self, Tensor other, *, Scalar alpha=1) -> Tensor(a!)
+        "aten::add_.Tensor" => Some(super::Kernel::AddInPlace),
+        // contiguous(Tensor(a) self, *, MemoryFormat memory_format=contiguous_format) -> Tensor(a)
+        "aten::contiguous" => Some(super::Kernel::Contiguous),
         // copy_(Tensor(a!) self, Tensor src, bool non_blocking=False) -> Tensor(a!)
         "aten::copy_" => Some(super::Kernel::Copy),
+        // expand(Tensor(a) self, SymInt[] size, *, bool implicit=False) -> Tensor(a)
+        "aten::expand" => Some(super::Kernel::Expand),
         // matmul(Tensor self, Tensor other) -> Tensor
         "aten::matmul" => Some(super::Kernel::Matmul),
+        // slice.Tensor(Tensor(a) self, int dim=0, SymInt? start=None, SymInt? end=None, SymInt step=1) -> Tensor(a)
+        "aten::slice.Tensor" => Some(super::Kernel::Slice),
         // sum(Tensor self, *, ScalarType? dtype=None) -> Tensor
         "aten::sum" => Some(super::Kernel::Sum),
         // transpose.int(Tensor(a) self, int dim0, int dim1) -> Tensor(a)

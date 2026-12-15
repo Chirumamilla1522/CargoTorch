@@ -42,9 +42,19 @@ jobs:
           python scripts/operator_coverage.py --manifest target/checkpoint1/schemas.json
       - name: Check PyTorch parity and fallback
         run: python tests/checkpoint1_parity.py --report target/checkpoint1/parity.json
-      - name: Upload the checkpoint evidence
+      - name: Check Checkpoint 2 tensor rules with fallback disabled
+        run: |
+          mkdir -p target/checkpoint2
+          python tests/checkpoint2_parity.py --report target/checkpoint2/parity.json
+      - name: Upload the Checkpoint 1 evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: checkpoint1
           path: target/checkpoint1/
+      - name: Upload the Checkpoint 2 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint2
+          path: target/checkpoint2/parity.json

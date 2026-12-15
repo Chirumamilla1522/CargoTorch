@@ -18,7 +18,7 @@ The target is a drop-in replacement for the agreed PyTorch 2.9.0 release surface
 - [x] Pin the Rust baseline commit and reference PyTorch revision. Keep the upstream checkout and generated datasets outside the published tree.
 - [x] Reproduce formatting, lint, Rust tests, operator parity, and XOR training parity from a clean snapshot of the published commit on macOS arm64 with Rust 1.96.0. See the commands below.
 - [x] Run the source inventory against the initialized upstream checkout and record the result.
-- [ ] Add a CPU parity CI job with pinned Python dependencies. Publish the operator inventory and parity summary as job artifacts.
+- [x] Add a CPU parity CI job with pinned Python dependencies. Publish the operator inventory and parity summary as job artifacts.
 - [ ] Record the release matrix by OS, architecture, Python version, device, dtype, layout, and subsystem. Track unavailable hardware and unverified combinations explicitly.
 - [ ] Decide which compatibility surfaces ship together. Include the Python API, serialization formats, compiler and export features, distributed backends, and extension interfaces. Record the permitted role of language bindings and vendor libraries.
 
@@ -26,7 +26,7 @@ The target is a drop-in replacement for the agreed PyTorch 2.9.0 release surface
 
 ## Checkpoint 1 — Route real calls through a generated dispatcher
 
-This is the next implementation checkpoint. Keep the existing Rust kernels behind a single dispatch path before adding more handwritten operator families.
+Keep the existing Rust kernels behind a single dispatch path before adding more handwritten operator families.
 
 | Task | Change | Check |
 | --- | --- | --- |
@@ -38,14 +38,14 @@ This is the next implementation checkpoint. Keep the existing Rust kernels behin
 
 **Exit check.** One Python integration test runs a forward and backward pass through Rust and demonstrates shared-storage writes. The same CI run proves that fallback is observable in mixed mode and rejected in Rust-only mode.
 
-### Checkpoint 1 local evidence
+### Checkpoint 1 evidence
 
 - [x] Generated a deterministic manifest for all 2,658 ATen overloads and verified that the generated Rust lookup matches the checked-in file.
 - [x] Ran the five registered operators from Python in CPU F32. The integration tests check values, shapes, strides, offsets, tensor versions, and first-order gradients. Leaf gradients use RuTorch's snapshot API.
 - [x] Checked that writing through a transposed view updates its base. Mutating a saved tensor causes the expected backward error.
 - [x] Observed a LibTorch fallback for out-of-place `aten::neg` in mixed mode and verified that Rust-only mode rejects it. The prototype permits fallback only for a contiguous, untracked CPU F32 snapshot, so it cannot transfer views or autograd graphs to LibTorch.
 - [x] Verified that a wrong value fails parity and that a fallback trace fails the Rust-only workload check.
-- [ ] Verify the checkpoint on GitHub Actions. The workflow and its report upload are present in the local changes.
+- [x] Verified the checkpoint on GitHub Actions. The parity job and both Rust jobs passed. [CI run #4](https://github.com/Chirumamilla1522/CargoTorch/actions/runs/49448930066)
 
 The Python driver owns tensors in a Rust subprocess and exchanges handles and metadata with it. It exercises the dispatcher as a prototype for the compatibility entry point. Mixed mode copies data only for the explicitly supported fallback case.
 
@@ -67,6 +67,26 @@ python3 tests/checkpoint1_parity.py --report target/checkpoint1/parity.json
 - [ ] Run edge cases for transposed and expanded inputs, chained views, complex conjugation, integer overflow, and NaN behavior. Fix common defects in shared code so each operator benefits.
 
 **Exit check.** The checkpoint 1 slice and its functional, in-place, and `out=` variants pass their applicable upstream tests with fallback disabled. Tests cover mutation and error paths as well as numerical output.
+
+### Checkpoint 2 first batch
+
+GitHub Actions compares these CPU F32 cases against PyTorch 2.9.0 with fallback disabled. The `checkpoint2` artifact contains the case results and dispatcher traces.
+
+- Slice, expand, and contiguous conversion check strides, offsets, shared storage and versions, and whether a view survives release of its base handle.
+- `add_.Tensor` checks scaled broadcasting through a view under no-grad. `add.out` checks writes to a same-shape strided destination, including exact and disjoint storage aliases.
+- `copy_`, `add_.Tensor`, and `add.out` check rejection of expanded destinations and partially overlapping dense aliases. The tests compare destination values and versions after rejection.
+- Empty broadcasting, NaN propagation, and repeated first-order backward with explicit gradients cover edge cases in the current dispatcher. Repeated backward is compared with PyTorch's retained graph behavior.
+
+Mixed mode still materializes a contiguous, untracked CPU F32 snapshot for the supported fallback. The fallback returns independent storage, including when the input is a contiguous view with a nonzero offset. Checkpoint 1 regression tests cover that boundary.
+
+The exit check remains open. It includes destination resizing and casting, the remaining operator variants, promotion and device selection, recording gradients through writes, default graph release, higher-order gradients, thread boundaries, and complex and integer cases.
+
+Run this batch locally after building the dispatcher as above.
+
+```sh
+mkdir -p target/checkpoint2
+python3 tests/checkpoint2_parity.py --report target/checkpoint2/parity.json
+```
 
 ## Checkpoint 3 — Complete CPU and Meta dispatch coverage
 

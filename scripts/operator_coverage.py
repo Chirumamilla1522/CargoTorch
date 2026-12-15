@@ -11,10 +11,15 @@ import torchgen
 from torchgen.gen import parse_native_yaml
 
 TARGET_VERSION = "2.9.0"
-CHECKPOINT1_OPERATORS = {
+DISPATCHER_OPERATORS = {
     "add.Tensor": "Add",
+    "add.out": "AddOut",
+    "add_.Tensor": "AddInPlace",
+    "contiguous": "Contiguous",
     "copy_": "Copy",
+    "expand": "Expand",
     "matmul": "Matmul",
+    "slice.Tensor": "Slice",
     "sum": "Sum",
     "transpose.int": "Transpose",
 }
@@ -432,6 +437,7 @@ MAPPED = {
     "abs": ("CpuTensor::abs", "Complex magnitude and backward"),
     "to.dtype": ("TypedTensor::to_dtype", "Same-device dtype conversion and default memory format"),
     "add.Tensor": ("TypedTensor::add", "Default alpha with dtype promotion"),
+    "add.out": ("Tensor::add_scaled_out", "Broadcasting into a correctly shaped, same-dtype destination with autograd recording off for tracked operands"),
     "sub.Tensor": ("TypedTensor::sub", "Default alpha with dtype promotion"),
     "mul.Tensor": ("TypedTensor::mul", "With dtype promotion"),
     "div.Tensor": ("TypedTensor::div", "Integral inputs promote to F32 for true division"),
@@ -562,7 +568,7 @@ def dispatcher_source(schemas):
         "pub(super) fn lookup(name: &str) -> Option<super::Kernel> {",
         "    match name {",
     ]
-    for name, variant in sorted(CHECKPOINT1_OPERATORS.items()):
+    for name, variant in sorted(DISPATCHER_OPERATORS.items()):
         lines.append(f"        // {schemas[name]}")
         lines.append(f'        "aten::{name}" => Some(super::Kernel::{variant}),')
     lines.extend(["        _ => None,", "    }", "}", ""])

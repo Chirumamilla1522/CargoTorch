@@ -42,6 +42,41 @@ impl<T: NumericElement> CpuTensor<T> {
         })
     }
 
+    /// Writes `self + alpha * other` to an output with the broadcast result shape.
+    pub fn add_scaled_out(&self, other: &Self, alpha: T, output: &Self) -> Result<()> {
+        if is_grad_enabled()
+            && (self.requires_grad() || other.requires_grad() || output.requires_grad())
+        {
+            return Err(Error::InvalidArgument(
+                "out= operations do not support automatic differentiation",
+            ));
+        }
+        let shape = broadcast_shape(self.shape(), other.shape())?;
+        if output.shape() != shape {
+            return Err(Error::InvalidArgument(
+                "out= destination must already have the broadcast result shape",
+            ));
+        }
+        output.check_write_layout()?;
+        output.check_partial_overlap(self)?;
+        output.check_partial_overlap(other)?;
+        if output.numel() == 0 {
+            return output.0.storage.bump_version();
+        }
+
+        // Snapshots preserve input values when an operand is also the output.
+        let left = self.data();
+        let right = other.data();
+        let left_strides = broadcast_strides(self.shape(), shape.len());
+        let right_strides = broadcast_strides(other.shape(), shape.len());
+        let alpha = alpha.to_opmath();
+        output.update_values(|_, index| {
+            let left = left[broadcast_index(index, &shape, &left_strides)].to_opmath();
+            let right = right[broadcast_index(index, &shape, &right_strides)].to_opmath();
+            T::from_opmath(left + alpha * right)
+        })
+    }
+
     pub fn sub_(&self, other: &Self) -> Result<()> {
         self.sub_scaled_(other, T::ONE)
     }

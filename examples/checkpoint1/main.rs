@@ -1,4 +1,4 @@
-//! Single-process tensor owner for the Checkpoint 1 Python parity driver.
+//! Single-process tensor owner for the Python dispatcher parity driver.
 
 mod registry;
 
@@ -11,10 +11,20 @@ use rutorch::{no_grad, Error, Tensor};
 
 enum Kernel {
     Add,
+    AddInPlace,
+    AddOut,
+    Contiguous,
     Copy,
+    Expand,
     Matmul,
+    Slice,
     Sum,
     Transpose,
+}
+
+enum DispatchOutput<'a> {
+    New(Tensor),
+    Existing(&'a str),
 }
 
 struct Session {
@@ -42,47 +52,73 @@ impl Session {
         let Some(kernel) = registry::lookup(name) else {
             return Err(format!("missing\t{name}"));
         };
-        if let (Kernel::Copy, [destination, source]) = (&kernel, args) {
-            let target = self.tensor(destination)?;
-            let source = self.tensor(source)?;
-            let copy = || target.copy_(source);
-            if record_grad { copy() } else { no_grad(copy) }.map_err(message)?;
-            return Ok(destination.to_string());
-        }
-        let evaluate = || -> Result<Tensor, String> {
-            let result = match (kernel, args) {
-                (Kernel::Add, [left, right] | [left, right, _]) => {
-                    let alpha: f32 = args
-                        .get(2)
-                        .map(|value| parse(value))
-                        .transpose()?
-                        .unwrap_or(1.0);
-                    let right = self.tensor(right)?;
-                    let scaled;
-                    let right = if alpha == 1.0 {
-                        right
-                    } else {
-                        scaled = right.mul(&Tensor::scalar(alpha, false)).map_err(message)?;
-                        &scaled
-                    };
-                    self.tensor(left)?.add(right)
-                }
-                (Kernel::Matmul, [left, right]) => self.tensor(left)?.matmul(self.tensor(right)?),
-                (Kernel::Sum, [input]) => Ok(self.tensor(input)?.sum()),
-                (Kernel::Transpose, [input, first, second]) => {
-                    self.tensor(input)?.transpose(parse(first)?, parse(second)?)
-                }
-                _ => return Err("invalid operator arguments".into()),
-            };
-            result.map_err(message)
-        };
-
-        let result = if record_grad {
+        let evaluate = || self.evaluate(kernel, args);
+        match if record_grad {
             evaluate()
         } else {
             no_grad(evaluate)
-        }?;
-        self.save(result)
+        }? {
+            DispatchOutput::New(tensor) => self.save(tensor),
+            DispatchOutput::Existing(id) => Ok(id.to_string()),
+        }
+    }
+
+    fn evaluate<'a>(&self, kernel: Kernel, args: &[&'a str]) -> Result<DispatchOutput<'a>, String> {
+        let result = match (kernel, args) {
+            (Kernel::Add, [left, right, scale @ ..]) => {
+                let scale = alpha(scale)?;
+                let right = self.tensor(right)?;
+                if scale == 1.0 {
+                    self.tensor(left)?.add(right)
+                } else {
+                    let scaled = right.mul(&Tensor::scalar(scale, false)).map_err(message)?;
+                    self.tensor(left)?.add(&scaled)
+                }
+            }
+            (Kernel::AddInPlace, [destination, source, scale @ ..]) => {
+                self.tensor(destination)?
+                    .add_scaled_(self.tensor(source)?, alpha(scale)?)
+                    .map_err(message)?;
+                return Ok(DispatchOutput::Existing(destination));
+            }
+            (Kernel::AddOut, [left, right, destination, scale @ ..]) => {
+                self.tensor(left)?
+                    .add_scaled_out(
+                        self.tensor(right)?,
+                        alpha(scale)?,
+                        self.tensor(destination)?,
+                    )
+                    .map_err(message)?;
+                return Ok(DispatchOutput::Existing(destination));
+            }
+            (Kernel::Contiguous, [input]) => {
+                let tensor = self.tensor(input)?;
+                if tensor.is_contiguous() {
+                    return Ok(DispatchOutput::Existing(input));
+                }
+                Ok(tensor.contiguous())
+            }
+            (Kernel::Copy, [destination, source]) => {
+                self.tensor(destination)?
+                    .copy_(self.tensor(source)?)
+                    .map_err(message)?;
+                return Ok(DispatchOutput::Existing(destination));
+            }
+            (Kernel::Expand, [input, shape]) => self.tensor(input)?.expand(&list(shape)?),
+            (Kernel::Matmul, [left, right]) => self.tensor(left)?.matmul(self.tensor(right)?),
+            (Kernel::Slice, [input, dim, start, end, step]) => self.tensor(input)?.slice(
+                parse(dim)?,
+                optional_bound(start)?,
+                optional_bound(end)?,
+                parse(step)?,
+            ),
+            (Kernel::Sum, [input]) => Ok(self.tensor(input)?.sum()),
+            (Kernel::Transpose, [input, first, second]) => {
+                self.tensor(input)?.transpose(parse(first)?, parse(second)?)
+            }
+            _ => return Err("invalid operator arguments".into()),
+        };
+        result.map(DispatchOutput::New).map_err(message)
     }
 
     fn run(&mut self, fields: &[&str]) -> Reply {
@@ -91,6 +127,16 @@ impl Session {
                 let tensor = Tensor::new(list(values)?, &list(shape)?, flag(requires_grad)?)
                     .map_err(message)?;
                 self.save(tensor)
+            }
+            ["release", id] => {
+                self.tensors
+                    .remove(&parse(id)?)
+                    .ok_or("unknown tensor handle")?;
+                Ok(String::new())
+            }
+            ["shares_storage", left, right] => {
+                let shared = self.tensor(left)?.shares_storage(self.tensor(right)?);
+                Ok(u8::from(shared).to_string())
             }
             ["dispatch", name, record_grad, args @ ..] => {
                 self.dispatch(name, flag(record_grad)?, args)
@@ -112,6 +158,15 @@ impl Session {
                 self.tensor(id)?.backward().map_err(message)?;
                 Ok(String::new())
             }
+            ["backward", id, gradient] => {
+                let tensor = self.tensor(id)?;
+                let gradient = self.tensor(gradient)?;
+                if gradient.shape() != tensor.shape() {
+                    return Err("gradient shape must match the output shape".into());
+                }
+                tensor.backward_with(&gradient.data()).map_err(message)?;
+                Ok(String::new())
+            }
             ["grad", id] => {
                 let tensor = self.tensor(id)?;
                 match tensor.grad() {
@@ -124,6 +179,22 @@ impl Session {
             }
             _ => Err("invalid command".into()),
         }
+    }
+}
+
+fn alpha(fields: &[&str]) -> Result<f32, String> {
+    match fields {
+        [] => Ok(1.0),
+        [value] => parse(value),
+        _ => Err("invalid operator arguments".into()),
+    }
+}
+
+fn optional_bound(value: &str) -> Result<Option<isize>, String> {
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        parse(value).map(Some)
     }
 }
 

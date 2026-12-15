@@ -1,4 +1,4 @@
-"""Python driver for the Checkpoint 1 CPU F32 dispatcher."""
+"""Python driver for the CPU F32 dispatcher."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,8 +24,14 @@ class Tensor:
     def inspect(self):
         return self.session.inspect(self)
 
-    def backward(self):
-        self.session.backward(self)
+    def backward(self, gradient=None):
+        self.session.backward(self, gradient)
+
+    def release(self):
+        self.session.release(self)
+
+    def shares_storage(self, other):
+        return self.session.shares_storage(self, other)
 
     @property
     def grad(self):
@@ -37,7 +43,7 @@ class DispatchError(RuntimeError):
 
 
 class Session:
-    """The child process owns its tensors and retains them until the session closes."""
+    """The child process owns each tensor handle until it is released or the session closes."""
 
     def __init__(self, executable: Path, *, allow_fallback=False):
         self.allow_fallback = allow_fallback
@@ -99,15 +105,24 @@ class Session:
             tracked == "1", contiguous == "1", _numbers(values, float),
         )
 
-    def backward(self, tensor):
-        self._success("backward", self._handle(tensor))
+    def backward(self, tensor, gradient=None):
+        fields = [self._handle(tensor)]
+        if gradient is not None:
+            fields.append(self._handle(gradient))
+        self._success("backward", *fields)
+
+    def release(self, tensor):
+        self._success("release", self._handle(tensor))
+
+    def shares_storage(self, left, right):
+        return self._success("shares_storage", self._handle(left), self._handle(right)) == "1"
 
     def gradient(self, tensor):
         handle = self._success("grad", self._handle(tensor))
         return Tensor(self, handle) if handle else None
 
     def call(self, operator, *args, record_grad=True):
-        fields = [self._handle(arg) if isinstance(arg, Tensor) else arg for arg in args]
+        fields = [self._dispatch_arg(arg) for arg in args]
         entry = {"operator": operator, "device": "cpu", "dtype": "float32", "layout": "strided"}
         try:
             status, handle = self._request("dispatch", operator, int(record_grad), *fields)
@@ -116,8 +131,9 @@ class Session:
             raise
         if status == "ok":
             self.trace.append({**entry, "implementation": "rust", "status": "passed"})
-            if operator == "aten::copy_":
-                return args[0]
+            for arg in args:
+                if isinstance(arg, Tensor) and arg.handle == handle:
+                    return arg
             return Tensor(self, handle)
         if status != "missing":
             raise DispatchError(f"unrecognized dispatcher response {status}")
@@ -132,6 +148,13 @@ class Session:
             raise
         self.trace.append({**entry, "implementation": "libtorch", "status": "passed"})
         return output
+
+    def _dispatch_arg(self, arg):
+        if isinstance(arg, Tensor):
+            return self._handle(arg)
+        if isinstance(arg, (tuple, list)):
+            return ",".join(map(str, arg))
+        return "" if arg is None else arg
 
     def _fallback(self, operator, args):
         # Snapshot copies are deliberately limited to an untracked, out-of-place

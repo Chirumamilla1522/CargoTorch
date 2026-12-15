@@ -16,10 +16,10 @@ sys.path.insert(0, str(ROOT / "python"))
 from checkpoint1 import DispatchError, Session
 
 
-def assert_matches(tensor, reference, *, gradient_snapshot=False):
+def assert_matches(tensor, reference, *, gradient_snapshot=False, equal_nan=False):
     state = tensor.inspect()
     actual = torch.tensor(state.values, dtype=torch.float32).reshape(state.shape)
-    torch.testing.assert_close(actual, reference.detach())
+    torch.testing.assert_close(actual, reference.detach(), equal_nan=equal_nan)
     assert state.shape == tuple(reference.shape)
     assert state.strides == reference.stride()
     assert state.offset == reference.storage_offset()
@@ -135,6 +135,14 @@ class CheckpointOne(unittest.TestCase):
             tracked = mixed.tensor([1.], (1,), requires_grad=True)
             with self.assertRaisesRegex(DispatchError, "untracked"):
                 mixed.call("aten::neg", tracked)
+            offset_view = mixed.call("aten::slice.Tensor", x, 0, 1, None, 1)
+            snapshot = mixed.call("aten::neg", offset_view)
+            assert_matches(snapshot, torch.tensor([3.]))
+            self.assertFalse(snapshot.shares_storage(x))
+            self.assertEqual(snapshot.inspect().offset, 0)
+            expanded = mixed.call("aten::expand", offset_view, (2,))
+            with self.assertRaisesRegex(DispatchError, "contiguous"):
+                mixed.call("aten::neg", expanded)
             self.traces["fallback_enabled"] = mixed.trace
         with Session(self.executable) as rust:
             x = rust.tensor([2., -3.], (2,))
@@ -150,26 +158,32 @@ class CheckpointOne(unittest.TestCase):
                 assert_matches(output, torch.tensor([1., 3.]))
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_checkpoint(case_type, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--executable", type=Path, default=ROOT / "target/debug/examples/checkpoint1")
     parser.add_argument("--report", type=Path, help="write test results and dispatcher traces as JSON")
     args = parser.parse_args()
     if torch.__version__.split("+", 1)[0] != "2.9.0":
         parser.error("this checkpoint requires PyTorch 2.9.0")
 
-    CheckpointOne.executable = args.executable
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CheckpointOne)
+    case_type.executable = args.executable
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(case_type)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if args.report:
-        failures = {test.id(): detail for test, detail in (*result.errors, *result.failures)}
-        test_names = unittest.defaultTestLoader.getTestCaseNames(CheckpointOne)
-        checks = {name: ("failed" if any(key.endswith(f".{name}") for key in failures) else "passed")
-                  for name in test_names}
+        failed = [*result.errors, *result.failures]
+        failures = {test.id(): detail for test, detail in failed}
+        failed_cases = {getattr(test, "test_case", test).id().rsplit(".", 1)[-1]
+                        for test, _ in failed}
+        checks = {name: ("failed" if name in failed_cases else "passed")
+                  for name in unittest.defaultTestLoader.getTestCaseNames(case_type)}
         args.report.write_text(json.dumps({
             "pytorch_version": torch.__version__,
             "checks": checks,
             "failures": failures,
-            "traces": CheckpointOne.traces,
+            "traces": case_type.traces,
         }, indent=2) + "\n", encoding="utf-8")
     sys.exit(0 if result.wasSuccessful() else 1)
+
+
+if __name__ == "__main__":
+    run_checkpoint(CheckpointOne, __doc__)
