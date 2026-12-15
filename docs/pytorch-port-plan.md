@@ -72,6 +72,8 @@ python3 tests/checkpoint1_parity.py --report target/checkpoint1/parity.json
 
 GitHub Actions compares CPU and Meta cases against PyTorch 2.9.0 with fallback disabled. The `checkpoint2` artifact contains the case results and dispatcher traces.
 
+The checkpoint suites and XOR training parity run on Ubuntu. The full operator fixture suite uses the macOS arm64 baseline. A Linux run exposed a complex `log2` difference between the PyTorch wheel's scalar and vector paths, which remains open for the CPU operator checkpoint.
+
 - Slice, expand, and contiguous conversion check strides, offsets, shared storage and versions, and whether a view survives release of its base handle.
 - `add.out` checks writes to strided destinations, output casting and resizing, and storage growth that preserves live views. The suite also checks resized outputs for axis sum, whole-tensor sum, and matrix multiplication.
 - `copy_`, `add_.Tensor`, and `add.out` check rejection of expanded destinations and partially overlapping dense aliases. The tests compare destination values and versions after rejection. They also cover exact and disjoint aliases.
