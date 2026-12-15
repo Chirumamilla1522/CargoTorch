@@ -4,6 +4,8 @@ RuTorch is a native Rust tensor and training crate with reverse-mode automatic d
 
 ## PyTorch compatibility
 
+The [PyTorch port plan and checkpoints](docs/pytorch-port-plan.md) track the work toward a drop-in replacement.
+
 The reference is **PyTorch 2.9.0**. Its packaged ATen inventory declares 2,658 native overloads. RuTorch maps 433 of them to partial implementations. The inventory tracks overloads individually, with the supported Rust API, devices, dtypes, and limits for each mapped row.
 
 ```sh
