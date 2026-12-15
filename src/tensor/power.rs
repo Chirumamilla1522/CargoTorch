@@ -190,9 +190,6 @@ macro_rules! complex_power_math {
 
             fn reciprocal(self) -> Self {
                 let Self { re, im } = self;
-                if re == 0.0 && im == 0.0 {
-                    return Self::new(<$type>::INFINITY.copysign(re), <$type>::NAN);
-                }
                 if re.is_infinite() && im.is_infinite() {
                     return Self::new(<$type>::NAN, <$type>::NAN);
                 }
