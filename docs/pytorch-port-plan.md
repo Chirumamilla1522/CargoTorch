@@ -38,6 +38,26 @@ This is the next implementation checkpoint. Keep the existing Rust kernels behin
 
 **Exit check.** One Python integration test runs a forward and backward pass through Rust and demonstrates shared-storage writes. The same CI run proves that fallback is observable in mixed mode and rejected in Rust-only mode.
 
+### Checkpoint 1 local evidence
+
+- [x] Generated a deterministic manifest for all 2,658 ATen overloads and verified that the generated Rust lookup matches the checked-in file.
+- [x] Ran the five registered operators from Python in CPU F32. The integration tests check values, shapes, strides, offsets, tensor versions, and first-order gradients. Leaf gradients use RuTorch's snapshot API.
+- [x] Checked that writing through a transposed view updates its base. Mutating a saved tensor causes the expected backward error.
+- [x] Observed a LibTorch fallback for out-of-place `aten::neg` in mixed mode and verified that Rust-only mode rejects it. The prototype permits fallback only for a contiguous, untracked CPU F32 snapshot, so it cannot transfer views or autograd graphs to LibTorch.
+- [x] Verified that a wrong value fails parity and that a fallback trace fails the Rust-only workload check.
+- [ ] Verify the checkpoint on GitHub Actions. The workflow and its report upload are present in the local changes.
+
+The Python driver owns tensors in a Rust subprocess and exchanges handles and metadata with it. It exercises the dispatcher as a prototype for the compatibility entry point. Mixed mode copies data only for the explicitly supported fallback case.
+
+Run the checkpoint locally with the reference environment below.
+
+```sh
+cargo build --locked --offline --example checkpoint1
+mkdir -p target/checkpoint1
+python3 scripts/operator_coverage.py --manifest target/checkpoint1/schemas.json
+python3 tests/checkpoint1_parity.py --report target/checkpoint1/parity.json
+```
+
 ## Checkpoint 2 — Make the shared tensor rules reliable
 
 - [ ] Match storage ownership, shared versions, view lifetimes, strides, offsets, and contiguity. Specify how storage crosses the fallback boundary and which calls require materialization.
