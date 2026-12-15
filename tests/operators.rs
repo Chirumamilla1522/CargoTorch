@@ -219,7 +219,26 @@ fn pytorch_forward_and_backward() -> std::result::Result<(), Box<dyn Error>> {
             .matmul(&other.transpose2d()?)?,
         &[("input", &input), ("other", &other)],
     )?;
+    let case = Case::new(&checkpoint, "cat_strided");
+    let input = case.tensor("input", true)?;
+    let other = case.tensor("other", true)?;
+    let empty = case.tensor("empty", true)?;
+    case.check(
+        &Tensor::cat(
+            &[input.transpose2d()?, empty.clone(), other.transpose2d()?],
+            -1,
+        )?,
+        &[("input", &input), ("other", &other), ("empty", &empty)],
+    )?;
+    check_unary(&checkpoint, "split_and_stack", |input| {
+        let slices = input.transpose2d()?.split_with_sizes(&[1, 0, 1, 1], -1)?;
+        Tensor::stack(&slices[2].unbind(0)?, -1)
+    })?;
+    check_unary(&checkpoint, "chunk_view", |input| {
+        Ok(input.transpose2d()?.chunk(4, -1)?.pop().unwrap())
+    })?;
 
+    check_pytorch_mutations(&checkpoint)?;
     let path =
         std::env::var_os("RUTORCH_TYPED_ROUNDTRIP").ok_or("missing roundtrip output path")?;
     let indices = checkpoint.index_tensor("gather.index")?;
@@ -232,6 +251,97 @@ fn pytorch_forward_and_backward() -> std::result::Result<(), Box<dyn Error>> {
             ("values", CheckpointTensor::F32(&values)),
         ])?,
     )?;
+    Ok(())
+}
+
+fn check_pytorch_mutations(checkpoint: &Checkpoint<'_>) -> TestResult {
+    use rutorch::IndexTensor;
+
+    let base = Tensor::new(vec![1., -2., 3., 4., 5., -6.], &[2, 3], false)?;
+    let view = base.transpose2d()?;
+    view.copy_(&Tensor::new(vec![1., -2., 3.], &[3, 1], false)?)?;
+    view.add_scaled_(&Tensor::new(vec![2., 3.], &[2], false)?, 2.)?;
+    view.sub_scaled_(&Tensor::new(vec![1., 2.], &[2], false)?, 3.)?;
+    view.mul_(&Tensor::new(vec![2., 1., 0.5], &[3, 1], false)?)?;
+    view.div_(&Tensor::scalar(2., false))?;
+    view.relu_()?;
+    view.select(0, 0)?.detach().fill_(-2.)?;
+    assert_eq!(
+        base.data(),
+        checkpoint.tensor("inplace.base", false)?.data()
+    );
+    assert_eq!(
+        &[base.version() as i64],
+        checkpoint.index_tensor("inplace.version")?.data()
+    );
+    let clone_strides: Vec<_> = view
+        .clone_tensor()
+        .strides()
+        .iter()
+        .map(|&stride| stride as i64)
+        .collect();
+    assert_eq!(
+        clone_strides,
+        checkpoint.index_tensor("inplace.clone_stride")?.data()
+    );
+
+    for (op, changed) in [
+        ("add", "other"),
+        ("mul", "self"),
+        ("mul", "other"),
+        ("div", "other"),
+        ("exp", "input"),
+        ("exp", "output"),
+        ("log", "input"),
+        ("relu", "input"),
+        ("relu", "output"),
+        ("softmax", "output"),
+        ("gelu", "input"),
+        ("gather", "input"),
+        ("matmul", "other"),
+        ("layer_norm", "input"),
+    ] {
+        let input = Tensor::new(vec![1., 2., 3., 4.], &[2, 2], true)?;
+        let other = Tensor::new(vec![2., 3., 4., 5.], &[2, 2], false)?;
+        let output = match op {
+            "add" => input.add(&other)?,
+            "mul" => input.mul(&other)?,
+            "div" => input.div(&other)?,
+            "exp" => input.exp(),
+            "log" => input.log(),
+            "relu" => input.relu(),
+            "softmax" => input.softmax(-1)?,
+            "gelu" => input.gelu_tanh(),
+            "gather" => input.gather(1, &IndexTensor::new(vec![0, 1], &[2, 1])?)?,
+            "matmul" => input.matmul(&other)?,
+            "layer_norm" => input.layer_norm(&[2, 2], Some(&other), None, 1e-5)?,
+            _ => unreachable!(),
+        };
+        match changed {
+            "input" | "self" => &input,
+            "other" => &other,
+            "output" => &output,
+            _ => unreachable!(),
+        }
+        .detach()
+        .zero_()?;
+        let name = format!("mutation.{op}_{changed}");
+        let result = output.sum().backward();
+        if checkpoint.bool_tensor(&format!("{name}.rejected"))?.data()[0] {
+            assert!(
+                matches!(result, Err(rutorch::Error::ModifiedInPlace { .. })),
+                "{name}"
+            );
+        } else {
+            result?;
+            let expected = checkpoint.tensor(&format!("{name}.grad"), false)?;
+            Case::new(checkpoint, &name).check_data(
+                &input.grad().unwrap(),
+                &expected.data(),
+                "grad",
+            );
+        }
+    }
     Ok(())
 }
 
@@ -256,7 +366,7 @@ impl<'a> Case<'a> {
     fn check(&self, output: &Tensor, inputs: &[(&str, &Tensor)]) -> TestResult {
         let expected = self.tensor("output", false)?;
         assert_eq!(output.shape(), expected.shape(), "{}.output", self.name);
-        self.check_data(output.data(), expected.data(), "output");
+        self.check_data(&output.data(), &expected.data(), "output");
         let strides_key = format!("{}.strides", self.name);
         if self.checkpoint.contains(&strides_key) {
             let strides = self.checkpoint.index_tensor(&strides_key)?;
@@ -276,7 +386,7 @@ impl<'a> Case<'a> {
                 self.name
             );
         }
-        output.backward_with(self.tensor("upstream", false)?.data())?;
+        output.backward_with(&self.tensor("upstream", false)?.data())?;
         for &(name, tensor) in inputs {
             let expected = self.tensor(&format!("{name}_grad"), false)?;
             assert_eq!(
@@ -286,7 +396,7 @@ impl<'a> Case<'a> {
                 self.name
             );
             let actual = tensor.grad().expect("input gradient");
-            self.check_data(&actual, expected.data(), &format!("{name}_grad"));
+            self.check_data(&actual, &expected.data(), &format!("{name}_grad"));
         }
         Ok(())
     }
@@ -357,6 +467,85 @@ fn views_share_storage_and_reshape_copies_only_when_required() -> Result<()> {
         input.grad().unwrap(),
         vec![0., 0., 1., 2., 2., 1., 0., 0., 0., 0., 0., 0.]
     );
+    Ok(())
+}
+
+#[test]
+fn split_views_preserve_empty_pieces_and_alias_the_parent() -> Result<()> {
+    let values = Tensor::new(vec![1., 2., 3., 4., 5., 6.], &[2, 3], true)?;
+    let parts = values.split_with_sizes(&[1, 0, 2], -1)?;
+    assert!(parts.iter().all(|part| part.shares_storage(&values)));
+    assert_eq!(parts[1].shape(), &[2, 0]);
+    assert_eq!(parts[1].storage_offset(), 1);
+    assert_eq!(parts[2].data(), &[2., 3., 5., 6.]);
+    assert_eq!(Tensor::cat(&parts, -1)?.data(), values.data());
+    assert_eq!(values.split(2, 1)?.len(), 2);
+    assert!(values.split(0, 1).is_err());
+    assert!(values.split_with_sizes(&[1, 1], 1).is_err());
+    assert!(values.chunk(0, 0).is_err());
+    assert!(Tensor::cat(&[values, Tensor::scalar(1., false)], 0).is_err());
+
+    let empty = Tensor::new(vec![], &[0, 2], true)?;
+    assert_eq!(empty.chunk(3, 0)?.len(), 3);
+    assert_eq!(empty.split(0, 0)?.len(), 1);
+    assert!(empty.unbind(0)?.is_empty());
+    assert_eq!(empty.unbind(1)?.len(), 2);
+    let output = Tensor::stack(&[empty.clone(), empty.clone()], -1)?;
+    assert_eq!(output.shape(), &[0, 2, 2]);
+    output.backward_with(&[])?;
+    assert_eq!(empty.grad(), Some(vec![]));
+    Ok(())
+}
+
+#[test]
+fn writes_refresh_strided_reads_and_preserve_snapshot_values() -> Result<()> {
+    let base = Tensor::new(vec![1., 2., 3., 4., 5., 6.], &[2, 3], false)?;
+    let transpose = base.transpose2d()?;
+    let base_snapshot = base.data();
+    let transposed_snapshot = transpose.data();
+    let column = transpose.select(0, 1)?;
+    column.add_(&Tensor::new(vec![10., 20.], &[2], false)?)?;
+    assert_eq!(base.data(), &[1., 12., 3., 4., 25., 6.]);
+    assert_eq!(transpose.data(), &[1., 4., 12., 25., 3., 6.]);
+    assert_eq!(base_snapshot, &[1., 2., 3., 4., 5., 6.]);
+    assert_eq!(transposed_snapshot, &[1., 4., 2., 5., 3., 6.]);
+    assert_eq!(column.version(), 1);
+    assert_eq!(transpose.version(), 1);
+    assert_eq!(base.version(), 1);
+
+    let copied = transpose.clone_tensor();
+    assert_eq!(copied.strides(), transpose.strides());
+    assert!(!copied.shares_storage(&transpose));
+    copied.zero_()?;
+    assert_eq!(copied.data(), &[0.; 6]);
+    assert_eq!(transpose.data(), &[1., 4., 12., 25., 3., 6.]);
+    Ok(())
+}
+
+#[test]
+fn inplace_broadcast_and_overlap_rules_leave_invalid_destinations_intact() -> Result<()> {
+    let base = Tensor::new(vec![1., 2., 3., 4.], &[4], false)?;
+    let first = base.narrow(0, 0, 3)?;
+    let last = base.narrow(0, 1, 3)?;
+    assert!(first.copy_(&last).is_err());
+    assert!(first.add_(&last).is_err());
+    assert!(first.copy_(&base).is_err());
+    assert_eq!(base.version(), 0);
+    assert_eq!(base.data(), &[1., 2., 3., 4.]);
+    let scalar = Tensor::scalar(8., false);
+    let expanded = scalar.expand(&[4])?;
+    assert!(expanded.copy_(&base).is_err());
+    expanded.copy_(&expanded)?;
+    assert_eq!(scalar.version(), 1);
+    expanded.zero_()?;
+    assert_eq!(scalar.data(), &[0.]);
+
+    let overlapping = base.as_strided(&[3, 2], &[1, 1], None)?;
+    overlapping.add_(&Tensor::scalar(1., false))?;
+    assert_eq!(base.data(), &[2., 4., 5., 5.]);
+    let empty = base.narrow(0, 4, 0)?;
+    empty.copy_(&scalar)?;
+    assert_eq!(empty.version(), 2);
     Ok(())
 }
 

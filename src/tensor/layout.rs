@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::{check_length, numel, Error, Result};
+use crate::{check_length, is_grad_enabled, numel, Error, Result, TensorElement};
 
-use super::{axis::normalize_axis, broadcast_index, Edge, Tensor};
+use super::{axis::normalize_axis, broadcast_index, CpuTensor, Edge, SavedVersion, Storage, View};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Layout {
     pub shape: Vec<usize>,
     pub strides: Vec<usize>,
     pub offset: usize,
     pub len: usize,
     pub contiguous: bool,
+    pub conjugated: bool,
+    pub negated: bool,
 }
 
 impl Layout {
@@ -22,6 +24,8 @@ impl Layout {
             offset: 0,
             len,
             contiguous: true,
+            conjugated: false,
+            negated: false,
         }
     }
 
@@ -42,15 +46,206 @@ impl Layout {
             offset,
             len,
             contiguous,
+            conjugated: false,
+            negated: false,
         }
     }
 
     pub fn position(&self, index: usize) -> usize {
-        self.offset + broadcast_index(index, &self.shape, &self.strides)
+        if self.contiguous {
+            self.offset + index
+        } else {
+            self.offset + broadcast_index(index, &self.shape, &self.strides)
+        }
+    }
+
+    pub fn logical_value<T: TensorElement>(&self, value: T) -> T {
+        let value = if self.conjugated {
+            value.conjugate()
+        } else {
+            value
+        };
+        if self.negated {
+            value.negate()
+        } else {
+            value
+        }
+    }
+
+    pub fn has_transform(&self) -> bool {
+        self.conjugated || self.negated
+    }
+
+    pub fn is_non_overlapping_dense(&self) -> bool {
+        if self.contiguous {
+            return true;
+        }
+        let mut axes: Vec<_> = self
+            .shape
+            .iter()
+            .copied()
+            .zip(self.strides.iter().copied())
+            .filter(|&(size, _)| size > 1)
+            .collect();
+        axes.sort_unstable_by_key(|&(_, stride)| stride);
+        let mut expected = 1;
+        for (size, stride) in axes {
+            if stride != expected {
+                return false;
+            }
+            expected *= size;
+        }
+        true
+    }
+
+    /// Dense output with the stride order preferred by broadcastable operands.
+    pub fn ordered_dense(shape: Vec<usize>, len: usize, inputs: &[&Self]) -> Self {
+        if inputs.iter().all(|input| input.contiguous) {
+            return Self::dense(shape, len);
+        }
+        let axes = Self::stride_order(&shape, inputs);
+        let mut strides = vec![0; shape.len()];
+        let mut stride = 1usize;
+        for axis in axes {
+            strides[axis] = stride;
+            stride = stride.saturating_mul(shape[axis].max(1));
+        }
+        Self::strided(shape, strides, 0, len)
+    }
+
+    pub fn iterator_dense(shape: Vec<usize>, len: usize, inputs: &[&Self]) -> Self {
+        if inputs.iter().all(|input| input.shape == shape) {
+            if inputs.iter().all(|input| input.contiguous) {
+                return Self::dense(shape, len);
+            }
+            if let &[n, c, h, w] = shape.as_slice() {
+                let channels_last = vec![c * h * w, 1, c * w, c];
+                if inputs.iter().all(|input| {
+                    [n, c, h, w]
+                        .into_iter()
+                        .zip(&input.strides)
+                        .zip(&channels_last)
+                        .all(|((size, actual), expected)| size == 1 || actual == expected)
+                }) {
+                    return Self::strided(shape, channels_last, 0, len);
+                }
+            }
+            if let Some(first) = inputs.first() {
+                if first.is_non_overlapping_dense()
+                    && inputs.iter().all(|input| input.strides == first.strides)
+                {
+                    return Self::strided(shape, first.strides.clone(), 0, len);
+                }
+            }
+        }
+        let axes = Self::stride_order(&shape, inputs);
+        if axes.iter().rev().copied().eq(0..shape.len()) {
+            return Self::dense(shape, len);
+        }
+        let mut strides = vec![0; shape.len()];
+        let mut stride = 1usize;
+        for axis in axes {
+            strides[axis] = stride;
+            stride = stride.saturating_mul(shape[axis]);
+        }
+        Self::strided(shape, strides, 0, len)
+    }
+
+    fn stride_order(shape: &[usize], inputs: &[&Self]) -> Vec<usize> {
+        let rank = shape.len();
+        let effective: Vec<Vec<usize>> = inputs
+            .iter()
+            .map(|input| {
+                let leading = rank - input.shape.len();
+                let mut strides = vec![0; leading];
+                strides.extend(input.shape.iter().zip(&input.strides).enumerate().map(
+                    |(axis, (&size, &stride))| {
+                        if size == shape[axis + leading] {
+                            stride
+                        } else {
+                            0
+                        }
+                    },
+                ));
+                strides
+            })
+            .collect();
+        let mut axes: Vec<_> = (0..rank).rev().collect();
+        // Ambiguous broadcast strides leave the default order in place.
+        for i in 1..rank {
+            let mut position = i;
+            let mut previous = i;
+            while previous > 0 {
+                previous -= 1;
+                let (left, right) = (axes[previous], axes[position]);
+                let order = effective.iter().find_map(|strides| {
+                    let (a, b) = (strides[left], strides[right]);
+                    if a == 0 || b == 0 {
+                        None
+                    } else if a != b {
+                        Some(a.cmp(&b))
+                    } else {
+                        (shape[left] > shape[right]).then_some(std::cmp::Ordering::Greater)
+                    }
+                });
+                match order {
+                    Some(std::cmp::Ordering::Greater) => {
+                        axes.swap(previous, position);
+                        position = previous;
+                    }
+                    Some(std::cmp::Ordering::Less) => break,
+                    _ => {}
+                }
+            }
+        }
+        axes
+    }
+
+    pub fn expanded(&self, sizes: &[isize]) -> Result<Self> {
+        let leading = sizes
+            .len()
+            .checked_sub(self.shape.len())
+            .ok_or(Error::InvalidArgument("expand cannot reduce the rank"))?;
+        let mut shape = vec![0; sizes.len()];
+        let mut strides = vec![0; sizes.len()];
+        for (axis, &size) in sizes.iter().enumerate().rev() {
+            let input_axis = axis.checked_sub(leading);
+            let input_size = input_axis.map_or(1, |i| self.shape[i]);
+            let target = if size == -1 && input_axis.is_some() {
+                input_size
+            } else {
+                usize::try_from(size)
+                    .map_err(|_| Error::InvalidArgument("invalid expanded dimension size"))?
+            };
+            shape[axis] = target;
+            if input_size == target {
+                if let Some(i) = input_axis {
+                    strides[axis] = self.strides[i];
+                } else if !self.shape.is_empty() {
+                    strides[axis] = shape[axis + 1]
+                        .checked_mul(strides[axis + 1])
+                        .ok_or(Error::ShapeOverflow)?;
+                }
+            } else if input_size != 1 {
+                return Err(Error::InvalidArgument(
+                    "expand can only change size-one dimensions",
+                ));
+            }
+        }
+        let len = numel(&shape)?;
+        let layout = Layout::strided(shape, strides, self.offset, len);
+        Ok(layout)
+    }
+
+    pub fn preserved_dense(&self) -> Self {
+        if self.is_non_overlapping_dense() {
+            return Self::strided(self.shape.clone(), self.strides.clone(), 0, self.len);
+        }
+        Self::ordered_dense(self.shape.clone(), self.len, &[self])
     }
 }
 
-impl Tensor {
+impl<T: TensorElement> CpuTensor<T> {
     pub fn numel(&self) -> usize {
         self.0.layout.len
     }
@@ -73,8 +268,8 @@ impl Tensor {
     }
 
     /// Tests whether two tensors share an allocation, even if their views do not overlap.
-    pub fn shares_storage(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0.storage, &other.0.storage)
+    pub fn shares_storage<U: TensorElement>(&self, other: &CpuTensor<U>) -> bool {
+        self.0.storage.allocation_id() == other.0.storage.allocation_id()
     }
 
     /// Creates a view at element strides and an optional absolute storage offset.
@@ -117,6 +312,67 @@ impl Tensor {
         self.dense_copy_with_shape(self.shape().to_vec())
     }
 
+    /// Copies values to independent storage, preserving the input's stride order.
+    /// Rust's `Clone` creates an alias to the existing tensor instead.
+    pub fn clone_tensor(&self) -> Self {
+        let (layout, values) = self.copy_preserving_order(std::convert::identity);
+        let recording = is_grad_enabled() && self.requires_grad();
+        let edges = if recording {
+            vec![Edge::new(self, |gradient| gradient.to_vec())]
+        } else {
+            Vec::new()
+        };
+        Self::storage_node(Storage::new(values), layout, recording, None, edges)
+    }
+
+    pub(super) fn convert_values<U: TensorElement>(&self) -> CpuTensor<U> {
+        let (layout, values) =
+            self.copy_preserving_order(|value| U::from_scalar(value.to_scalar()));
+        let recording = is_grad_enabled() && self.requires_grad() && U::DTYPE.is_differentiable();
+        let edges = if recording {
+            vec![Edge::cast(self, |gradient: &[U]| {
+                gradient
+                    .iter()
+                    .map(|&value| T::from_scalar(value.to_scalar()))
+                    .collect()
+            })]
+        } else {
+            Vec::new()
+        };
+        CpuTensor::storage_node(Storage::new(values), layout, recording, None, edges)
+    }
+
+    fn copy_preserving_order<U: TensorElement>(
+        &self,
+        convert: impl Fn(T) -> U,
+    ) -> (Layout, Rc<[U]>) {
+        let input = &self.0.layout;
+        let output = input.preserved_dense();
+        if input.len == 0 {
+            return (output, Rc::from([]));
+        }
+        let source = self.0.storage.values();
+        let convert = |value| convert(input.logical_value(value));
+        let values = if input.is_non_overlapping_dense() {
+            source[input.offset..input.offset + input.len]
+                .iter()
+                .copied()
+                .map(convert)
+                .collect()
+        } else if output.contiguous {
+            (0..input.len)
+                .map(|i| convert(source[input.position(i)]))
+                .collect()
+        } else {
+            let mut values = vec![U::ZERO; input.len];
+            for i in 0..input.len {
+                values[output.position(i)] = convert(source[input.position(i)]);
+            }
+            values.into()
+        };
+        (output, values)
+    }
+
     /// Changes shape, sharing storage whenever the strides permit it.
     pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
         self.reshape_layout(shape.to_vec(), false)
@@ -132,10 +388,10 @@ impl Tensor {
         self.reshape_layout(infer_shape(sizes, self.numel())?, true)
     }
 
-    fn reshape_layout(&self, shape: Vec<usize>, view_only: bool) -> Result<Self> {
+    pub(super) fn reshape_layout(&self, shape: Vec<usize>, view_only: bool) -> Result<Self> {
         let len = self.numel();
         check_length(numel(&shape)?, len)?;
-        match view_strides(self, &shape) {
+        match view_strides(&self.0.layout, &shape) {
             Some(strides) => Ok(self.storage_view(
                 Layout::strided(shape, strides, self.storage_offset(), len),
                 |gradient| gradient.to_vec(),
@@ -148,10 +404,7 @@ impl Tensor {
     }
 
     fn dense_copy_with_shape(&self, shape: Vec<usize>) -> Self {
-        let storage = match self.0.row_major.get() {
-            Some(values) => Rc::from(values.as_ref()),
-            None => self.strided_values().collect(),
-        };
+        let storage = Rc::from(self.data().as_ref());
         Self::operation(
             storage,
             shape,
@@ -159,18 +412,42 @@ impl Tensor {
         )
     }
 
-    fn storage_view(
+    pub(super) fn storage_view(
+        &self,
+        mut layout: Layout,
+        pullback: impl Fn(&[T]) -> Vec<T> + 'static,
+    ) -> Self {
+        layout.conjugated = self.is_conj();
+        layout.negated = self.0.layout.negated;
+        self.storage_view_with_transform(layout, pullback)
+    }
+
+    pub(super) fn storage_view_with_transform(
         &self,
         layout: Layout,
-        pullback: impl Fn(&[f32]) -> Vec<f32> + 'static,
+        pullback: impl Fn(&[T]) -> Vec<T> + 'static,
     ) -> Self {
+        self.typed_storage_view(self.0.storage.clone(), layout, pullback)
+    }
+
+    pub(super) fn typed_storage_view<U: TensorElement>(
+        &self,
+        storage: Rc<Storage<U>>,
+        layout: Layout,
+        pullback: impl Fn(&[U]) -> Vec<T> + 'static,
+    ) -> CpuTensor<U> {
         let requires_grad = self.requires_grad();
-        let edges = if requires_grad {
-            vec![Edge::new(self, pullback)]
+        let recording = is_grad_enabled();
+        let edges = if requires_grad && recording {
+            vec![Edge::cast(self, pullback)]
         } else {
             Vec::new()
         };
-        Self::storage_node(self.0.storage.clone(), layout, requires_grad, edges)
+        let view = View {
+            source: self.0.clone(),
+            no_grad_version: (!recording).then(|| SavedVersion::new(&self.0.storage)),
+        };
+        CpuTensor::storage_node(storage, layout, !edges.is_empty(), Some(view), edges)
     }
 
     // Gradients use logical row-major addresses in the parent, including overlapping views.
@@ -183,320 +460,67 @@ impl Tensor {
         let len = self.numel();
         let shape = layout.shape.clone();
         self.storage_view(layout, move |gradient| {
-            let mut result = vec![0.0; len];
+            let mut result = vec![T::OpMath::ZERO; len];
             for (i, &value) in gradient.iter().enumerate() {
                 let index = logical_offset + broadcast_index(i, &shape, &logical_strides);
-                result[index] += value;
+                result[index] = result[index].accumulate(value.to_opmath());
             }
-            result
+            result.into_iter().map(T::from_opmath).collect()
         })
     }
 
     /// Broadcasts size-one dimensions using zero strides. A -1 preserves an existing size.
     pub fn expand(&self, sizes: &[isize]) -> Result<Self> {
-        let leading = sizes
-            .len()
-            .checked_sub(self.shape().len())
-            .ok_or(Error::InvalidArgument("expand cannot reduce the rank"))?;
-        let mut shape = vec![0; sizes.len()];
-        let mut strides = vec![0; sizes.len()];
-        let mut logical_strides = vec![0; sizes.len()];
-        let parent_strides = dense_strides(self.shape());
-        for (axis, &size) in sizes.iter().enumerate().rev() {
-            let input_axis = axis.checked_sub(leading);
-            let input_size = input_axis.map_or(1, |i| self.shape()[i]);
-            let target = if size == -1 && input_axis.is_some() {
-                input_size
-            } else {
-                usize::try_from(size)
-                    .map_err(|_| Error::InvalidArgument("invalid expanded dimension size"))?
-            };
-            shape[axis] = target;
-            if input_size == target {
-                if let Some(i) = input_axis {
-                    strides[axis] = self.strides()[i];
-                    logical_strides[axis] = parent_strides[i];
-                } else if !self.shape().is_empty() {
-                    strides[axis] = shape[axis + 1]
-                        .checked_mul(strides[axis + 1])
-                        .ok_or(Error::ShapeOverflow)?;
-                }
-            } else if input_size != 1 {
-                return Err(Error::InvalidArgument(
-                    "expand can only change size-one dimensions",
-                ));
-            }
-        }
-        let len = numel(&shape)?;
-        let layout = Layout::strided(shape, strides, self.storage_offset(), len);
-        Ok(self.reindex_view(layout, logical_strides, 0))
-    }
-
-    /// Slices an axis with Python-style bounds and a positive step.
-    pub fn slice(
-        &self,
-        dim: isize,
-        start: Option<isize>,
-        end: Option<isize>,
-        step: usize,
-    ) -> Result<Self> {
-        let axis = normalize_axis(dim, self.shape().len())?;
-        if step == 0 {
-            return Err(Error::InvalidArgument("slice step must be positive"));
-        }
-        let width = self.shape()[axis];
-        let start = start.map_or(0, |bound| slice_bound(bound, width));
-        let end = end.map_or(width, |bound| slice_bound(bound, width));
-        self.slice_axis(axis, start, end, step)
-    }
-
-    /// Returns a fixed-length range along the given axis.
-    pub fn narrow(&self, dim: isize, start: isize, length: usize) -> Result<Self> {
-        let axis = normalize_axis(dim, self.shape().len())?;
-        let width = self.shape()[axis];
-        let start = if start < 0 {
-            width.checked_sub(start.unsigned_abs())
-        } else {
-            Some(start as usize)
-        };
-        let (start, end) = start
-            .and_then(|start| start.checked_add(length).map(|end| (start, end)))
-            .filter(|&(_, end)| end <= width)
-            .ok_or(Error::InvalidArgument("narrow range is out of bounds"))?;
-        self.slice_axis(axis, start, end, 1)
-    }
-
-    fn slice_axis(&self, axis: usize, start: usize, end: usize, step: usize) -> Result<Self> {
-        let mut shape = self.shape().to_vec();
-        shape[axis] = end.saturating_sub(start).div_ceil(step);
-        let len = numel(&shape)?;
-        let mut strides = self.strides().to_vec();
-        let offset = offset_for(self.storage_offset(), start, strides[axis])?;
-        strides[axis] = strides[axis]
-            .checked_mul(step)
-            .ok_or(Error::ShapeOverflow)?;
-        let mut logical = dense_strides(self.shape());
-        let logical_offset = if len == 0 { 0 } else { start * logical[axis] };
-        // Singleton dimensions never advance the logical address.
-        logical[axis] = if shape[axis] > 1 && len != 0 {
-            logical[axis] * step
-        } else {
-            0
-        };
-        let layout = Layout::strided(shape, strides, offset, len);
-        Ok(self.reindex_view(layout, logical, logical_offset))
-    }
-
-    /// Selects one index of an axis and removes that axis from the result.
-    pub fn select(&self, dim: isize, index: isize) -> Result<Self> {
-        let axis = normalize_axis(dim, self.shape().len())?;
-        let width = self.shape()[axis];
-        let index = if index < 0 {
-            width.checked_sub(index.unsigned_abs())
-        } else {
-            Some(index as usize)
-        }
-        .filter(|&index| index < width)
-        .ok_or(Error::InvalidArgument("select index is out of range"))?;
-        let mut shape = self.shape().to_vec();
-        shape.remove(axis);
-        let len = numel(&shape)?;
-        let mut strides = self.strides().to_vec();
-        let offset = offset_for(self.storage_offset(), index, strides.remove(axis))?;
-        let mut logical = dense_strides(self.shape());
-        let logical_stride = logical.remove(axis);
-        let logical_offset = if len == 0 { 0 } else { index * logical_stride };
-        let layout = Layout::strided(shape, strides, offset, len);
-        Ok(self.reindex_view(layout, logical, logical_offset))
-    }
-
-    /// Inserts a size-one axis. A negative index counts from the resulting rank.
-    pub fn unsqueeze(&self, dim: isize) -> Result<Self> {
-        let axis = normalize_axis(dim, self.shape().len() + 1)?;
-        let stride = if axis == self.shape().len() {
-            1
-        } else {
-            self.shape()[axis]
-                .checked_mul(self.strides()[axis])
-                .ok_or(Error::ShapeOverflow)?
-        };
-        let mut shape = self.shape().to_vec();
-        shape.insert(axis, 1);
-        let mut strides = self.strides().to_vec();
-        strides.insert(axis, stride);
-        let layout = Layout::strided(shape, strides, self.storage_offset(), self.numel());
-        Ok(self.storage_view(layout, |gradient| gradient.to_vec()))
-    }
-
-    /// Removes all size-one axes.
-    pub fn squeeze(&self) -> Self {
-        self.squeeze_axes(|_| true)
-    }
-
-    /// Removes the given axis when its size is one.
-    pub fn squeeze_dim(&self, dim: isize) -> Result<Self> {
-        let axis = normalize_axis(dim, self.shape().len().max(1))?;
-        Ok(self.squeeze_axes(|i| i == axis))
-    }
-
-    fn squeeze_axes(&self, selected: impl Fn(usize) -> bool) -> Self {
-        let (shape, strides) = self
-            .shape()
-            .iter()
-            .copied()
-            .zip(self.strides().iter().copied())
-            .enumerate()
-            .filter_map(|(axis, (size, stride))| {
-                (size != 1 || !selected(axis)).then_some((size, stride))
-            })
-            .unzip();
-        let layout = Layout::strided(shape, strides, self.storage_offset(), self.numel());
-        self.storage_view(layout, |gradient| gradient.to_vec())
-    }
-
-    /// Combines an inclusive range of dimensions using reshape semantics.
-    pub fn flatten(&self, start_dim: isize, end_dim: isize) -> Result<Self> {
-        let rank = self.shape().len().max(1);
-        let start = normalize_axis(start_dim, rank)?;
-        let end = normalize_axis(end_dim, rank)?;
-        if start > end {
-            return Err(Error::InvalidArgument(
-                "flatten dimensions must be in order",
-            ));
-        }
-        if self.shape().is_empty() {
-            return self.reshape(&[1]);
-        }
-        if start == end {
-            return Ok(self.clone());
-        }
-        let mut shape = self.shape()[..start].to_vec();
-        shape.push(numel(&self.shape()[start..=end])?);
-        shape.extend_from_slice(&self.shape()[end + 1..]);
-        self.reshape_layout(shape, false)
-    }
-
-    /// Appends a diagonal along the two specified axes as the last dimension.
-    pub fn diagonal(&self, offset: isize, dim1: isize, dim2: isize) -> Result<Self> {
-        let rank = self.shape().len();
-        let first = normalize_axis(dim1, rank)?;
-        let second = normalize_axis(dim2, rank)?;
-        if first == second {
-            return Err(Error::InvalidArgument(
-                "diagonal dimensions must be distinct",
-            ));
-        }
-        let (axis, start) = if offset < 0 {
-            (first, offset.unsigned_abs())
-        } else {
-            (second, offset as usize)
-        };
-        let mut sizes = [self.shape()[first], self.shape()[second]];
-        sizes[usize::from(offset >= 0)] = self.shape()[axis].saturating_sub(start);
-        let diagonal = sizes[0].min(sizes[1]);
-        let dense = dense_strides(self.shape());
-        let mut shape = Vec::with_capacity(rank - 1);
-        let mut strides = Vec::with_capacity(rank - 1);
-        let mut logical = Vec::with_capacity(rank - 1);
-        for (i, &stride) in dense.iter().enumerate() {
-            if i != first && i != second {
-                shape.push(self.shape()[i]);
-                strides.push(self.strides()[i]);
-                logical.push(stride);
-            }
-        }
-        shape.push(diagonal);
-        let len = numel(&shape)?;
-        let mut storage_offset = self.storage_offset();
-        if diagonal != 0 {
-            storage_offset = offset_for(storage_offset, start, self.strides()[axis])?;
-        }
-        strides.push(
-            self.strides()[first]
-                .checked_add(self.strides()[second])
-                .ok_or(Error::ShapeOverflow)?,
+        let layout = self.0.layout.expanded(sizes)?;
+        let leading = sizes.len() - self.shape().len();
+        let mut logical_strides = vec![0; leading];
+        logical_strides.extend(
+            self.shape()
+                .iter()
+                .zip(dense_strides(self.shape()))
+                .zip(&layout.shape[leading..])
+                .map(|((&size, stride), &target)| if size == target { stride } else { 0 }),
         );
-        logical.push(if len != 0 && diagonal > 1 {
-            dense[first] + dense[second]
-        } else {
-            0
-        });
-        let logical_offset = if len == 0 { 0 } else { start * dense[axis] };
-        let layout = Layout::strided(shape, strides, storage_offset, len);
-        Ok(self.reindex_view(layout, logical, logical_offset))
-    }
-
-    /// Returns sliding windows along an axis and appends the window size as the last dimension.
-    pub fn unfold(&self, dim: isize, size: usize, step: usize) -> Result<Self> {
-        let axis = normalize_axis(dim, self.shape().len().max(1))?;
-        let width = self.shape().get(axis).copied().unwrap_or(1);
-        if size > width || step == 0 {
-            return Err(Error::InvalidArgument(
-                "unfold requires a positive step and a window no larger than the dimension",
-            ));
-        }
-        let mut shape = self.shape().to_vec();
-        let mut strides = self.strides().to_vec();
-        let mut logical = dense_strides(self.shape());
-        if !shape.is_empty() {
-            shape[axis] = ((width - size) / step)
-                .checked_add(1)
-                .ok_or(Error::ShapeOverflow)?;
-            strides.push(strides[axis]);
-            strides[axis] = strides[axis]
-                .checked_mul(step)
-                .ok_or(Error::ShapeOverflow)?;
-            logical.push(logical[axis]);
-            logical[axis] = if shape[axis] > 1 && size != 0 {
-                logical[axis]
-                    .checked_mul(step)
-                    .ok_or(Error::ShapeOverflow)?
-            } else {
-                0
-            };
-        } else {
-            strides.push(1);
-            logical.push(1);
-        }
-        shape.push(size);
-        let len = numel(&shape)?;
-        let layout = Layout::strided(shape, strides, self.storage_offset(), len);
-        Ok(self.reindex_view(layout, logical, 0))
+        Ok(self.reindex_view(layout, logical_strides, 0))
     }
 }
 
-fn as_strided_backward(input: &Layout, output: &Layout, gradient: &[f32]) -> Vec<f32> {
+fn as_strided_backward<T: TensorElement>(
+    input: &Layout,
+    output: &Layout,
+    gradient: &[T],
+) -> Vec<T> {
     if input.len == 0 || output.len == 0 {
-        return vec![0.0; input.len];
+        return vec![T::ZERO; input.len];
     }
     if input.contiguous {
-        let mut result = vec![0.0; input.len];
+        let mut result = vec![T::OpMath::ZERO; input.len];
         for (index, &value) in gradient.iter().enumerate() {
             if let Some(slot) = output
                 .position(index)
                 .checked_sub(input.offset)
                 .and_then(|position| result.get_mut(position))
             {
-                *slot += value;
+                *slot = slot.accumulate(value.to_opmath());
             }
         }
-        return result;
+        return result.into_iter().map(T::from_opmath).collect();
     }
 
     // Split each address's gradient among the logical elements that read it in the input.
-    let mut storage: HashMap<usize, (f32, usize)> = HashMap::new();
+    let mut storage: HashMap<usize, (T::OpMath, usize)> = HashMap::new();
     for index in 0..input.len {
         storage.entry(input.position(index)).or_default().1 += 1;
     }
     for (index, &value) in gradient.iter().enumerate() {
         if let Some((sum, _)) = storage.get_mut(&output.position(index)) {
-            *sum += value;
+            *sum = sum.accumulate(value.to_opmath());
         }
     }
     (0..input.len)
         .map(|index| {
             let (sum, count) = storage[&input.position(index)];
-            sum / count as f32
+            T::from_opmath(sum.divide_count(count))
         })
         .collect()
 }
@@ -510,22 +534,32 @@ pub(super) fn dense_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-fn slice_bound(bound: isize, width: usize) -> usize {
-    if bound < 0 {
-        width.saturating_sub(bound.unsigned_abs())
-    } else {
-        (bound as usize).min(width)
-    }
-}
-
-fn offset_for(base: usize, index: usize, stride: usize) -> Result<usize> {
+pub(super) fn offset_for(base: usize, index: usize, stride: usize) -> Result<usize> {
     index
         .checked_mul(stride)
         .and_then(|offset| base.checked_add(offset))
         .ok_or(Error::ShapeOverflow)
 }
 
-fn infer_shape(sizes: &[isize], elements: usize) -> Result<Vec<usize>> {
+pub(super) fn strided_span(
+    shape: &[usize],
+    strides: &[usize],
+    offset: usize,
+    len: usize,
+) -> Result<usize> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let last = shape
+        .iter()
+        .zip(strides)
+        .try_fold(offset, |position, (&size, &stride)| {
+            offset_for(position, size - 1, stride)
+        })?;
+    last.checked_add(1).ok_or(Error::ShapeOverflow)
+}
+
+pub(super) fn infer_shape(sizes: &[isize], elements: usize) -> Result<Vec<usize>> {
     let mut inferred = None;
     let shape = sizes
         .iter()
@@ -553,13 +587,13 @@ fn infer_shape(sizes: &[isize], elements: usize) -> Result<Vec<usize>> {
     Ok(shape)
 }
 
-fn view_strides(input: &Tensor, shape: &[usize]) -> Option<Vec<usize>> {
-    let old_shape = input.shape();
-    let old_strides = input.strides();
+pub(super) fn view_strides(input: &Layout, shape: &[usize]) -> Option<Vec<usize>> {
+    let old_shape = &input.shape;
+    let old_strides = &input.strides;
     if old_shape.is_empty() {
         return Some(vec![1; shape.len()]);
     }
-    if input.numel() == 0 {
+    if input.len == 0 {
         return Some(if shape == old_shape {
             old_strides.to_vec()
         } else {

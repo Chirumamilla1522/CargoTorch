@@ -1,59 +1,117 @@
-use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
-use crate::{check_length, numel, Error, Result};
+use crate::{
+    check_length, is_grad_enabled, numel, DType, Device, Error, FloatElement, FloatMath,
+    NumericElement, NumericMath, Result, TensorElement,
+};
 
+mod arithmetic;
+mod autograd;
 mod axis;
+mod compare;
+mod complex;
+mod concatenate;
+mod indexed_reduce;
 mod indexing;
+mod inplace;
 mod layout;
+mod mask;
 mod matmul;
+mod meta;
+mod moments;
+mod norm;
 mod normalization;
+mod order;
+mod power;
+mod quantile;
+mod reduction;
+mod scan;
+mod selection;
 pub(crate) mod spatial;
+mod storage;
+mod transcendental;
+mod typed;
+mod unary;
+mod views;
 
-/// A strided CPU F32 tensor. Cloning shares its storage and gradient slot.
+pub use arithmetic::DivisionRounding;
+use autograd::{BackwardNode, Edge};
+pub use indexed_reduce::IndexedReduction;
+pub use meta::MetaTensor;
+pub use quantile::QuantileInterpolation;
+pub use storage::TensorData;
+use storage::{SavedVersion, Storage};
+pub use typed::TypedTensor;
+
+/// The default single-precision CPU tensor.
+pub type Tensor = CpuTensor<f32>;
+
+/// A strided CPU tensor. Cloning shares its storage and gradient slot.
 #[derive(Clone)]
-pub struct Tensor(Rc<Node>);
+pub struct CpuTensor<T: TensorElement>(Rc<Node<T>>);
 
-struct Node {
-    storage: Rc<[f32]>,
+struct Node<T: TensorElement> {
+    storage: Rc<Storage<T>>,
     layout: layout::Layout,
-    row_major: OnceCell<Box<[f32]>>,
-    requires_grad: bool,
-    edges: Vec<Edge>,
-    grad: RefCell<Option<Vec<f32>>>,
+    row_major: RefCell<Option<RowMajorCache<T>>>,
+    requires_grad: Cell<bool>,
+    view: Option<View>,
+    edges: Vec<Edge<T>>,
+    grad: RefCell<Option<Vec<T>>>,
 }
 
-type Pullback = Box<dyn Fn(&[f32]) -> Vec<f32>>;
-
-struct Edge {
-    input: Tensor,
-    pullback: Pullback,
+struct View {
+    source: Rc<dyn BackwardNode>,
+    no_grad_version: Option<SavedVersion>,
 }
 
-impl Edge {
-    fn new(input: &Tensor, pullback: impl Fn(&[f32]) -> Vec<f32> + 'static) -> Self {
-        Self {
-            input: input.clone(),
-            pullback: Box::new(pullback),
+struct RowMajorCache<T> {
+    version: u64,
+    values: Rc<[T]>,
+}
+
+type BinaryKernel<T> = fn(T, T) -> T;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Binary {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl Binary {
+    fn kernels<T: NumericMath>(self) -> (BinaryKernel<T>, BinaryKernel<T>, BinaryKernel<T>) {
+        match self {
+            Self::Add => (|a, b| a + b, |_, _| T::ONE, |_, _| T::ONE),
+            Self::Sub => (|a, b| a - b, |_, _| T::ONE, |_, _| -T::ONE),
+            Self::Mul => (|a, b| a * b, |_, b| b.conjugate(), |a, _| a.conjugate()),
+            Self::Div => (
+                |a, b| a / b,
+                |_, b| T::ONE / b.conjugate(),
+                |a, b| (-(a / b) / b).conjugate(),
+            ),
         }
     }
 }
 
-impl fmt::Debug for Tensor {
+impl<T: TensorElement> fmt::Debug for CpuTensor<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Tensor")
             .field("shape", &self.shape())
+            .field("dtype", &self.dtype())
             .field("data", &self.data())
             .field("requires_grad", &self.requires_grad())
             .finish()
     }
 }
 
-impl Tensor {
-    pub fn new(data: Vec<f32>, shape: &[usize], requires_grad: bool) -> Result<Self> {
+impl<T: TensorElement> CpuTensor<T> {
+    pub fn new(data: Vec<T>, shape: &[usize], requires_grad: bool) -> Result<Self> {
+        check_grad_dtype::<T>(requires_grad)?;
         check_length(numel(shape)?, data.len())?;
         Ok(Self::node(
             data.into(),
@@ -63,53 +121,129 @@ impl Tensor {
         ))
     }
 
-    pub fn scalar(value: f32, requires_grad: bool) -> Self {
-        Self::node(Rc::from([value]), Vec::new(), requires_grad, Vec::new())
+    pub fn dtype(&self) -> DType {
+        T::DTYPE
     }
 
-    fn node(data: Rc<[f32]>, shape: Vec<usize>, requires_grad: bool, edges: Vec<Edge>) -> Self {
+    pub fn device(&self) -> Device {
+        Device::Cpu
+    }
+
+    fn node(data: Rc<[T]>, shape: Vec<usize>, requires_grad: bool, edges: Vec<Edge<T>>) -> Self {
         let layout = layout::Layout::dense(shape, data.len());
-        Self::storage_node(data, layout, requires_grad, edges)
+        Self::storage_node(Storage::new(data), layout, requires_grad, None, edges)
     }
 
     fn storage_node(
-        storage: Rc<[f32]>,
+        storage: Rc<Storage<T>>,
         layout: layout::Layout,
         requires_grad: bool,
-        edges: Vec<Edge>,
+        view: Option<View>,
+        edges: Vec<Edge<T>>,
     ) -> Self {
         Self(Rc::new(Node {
             storage,
             layout,
-            row_major: OnceCell::new(),
-            requires_grad,
+            row_major: RefCell::new(None),
+            requires_grad: Cell::new(requires_grad),
+            view,
             edges,
             grad: RefCell::new(None),
         }))
     }
 
-    fn operation(data: Rc<[f32]>, shape: Vec<usize>, mut edges: Vec<Edge>) -> Self {
-        edges.retain(|edge| edge.input.requires_grad());
-        Self::node(data, shape, !edges.is_empty(), edges)
+    fn operation(data: Rc<[T]>, shape: Vec<usize>, edges: Vec<Edge<T>>) -> Self {
+        let layout = layout::Layout::dense(shape, data.len());
+        Self::operation_with_layout(data, layout, edges)
     }
 
-    /// Returns values in logical row-major order, copying a strided view on first access.
-    pub fn data(&self) -> &[f32] {
+    fn operation_with_layout(
+        data: Rc<[T]>,
+        layout: layout::Layout,
+        mut edges: Vec<Edge<T>>,
+    ) -> Self {
+        if is_grad_enabled() {
+            edges.retain(Edge::is_tracked);
+        } else {
+            edges.clear();
+        }
+        Self::storage_node(Storage::new(data), layout, !edges.is_empty(), None, edges)
+    }
+
+    fn operation_saving_output(data: Rc<[T]>, shape: Vec<usize>, edge: Edge<T>) -> Self {
+        Self::operation_saving_output_edges(data, shape, vec![edge])
+    }
+
+    fn operation_saving_output_edges(
+        data: Rc<[T]>,
+        shape: Vec<usize>,
+        edges: Vec<Edge<T>>,
+    ) -> Self {
+        let layout = layout::Layout::dense(shape, data.len());
+        Self::operation_saving_output_layout(data, layout, edges)
+    }
+
+    fn operation_saving_output_layout(
+        data: Rc<[T]>,
+        layout: layout::Layout,
+        mut edges: Vec<Edge<T>>,
+    ) -> Self {
+        if !is_grad_enabled() {
+            return Self::operation_with_layout(data, layout, Vec::new());
+        }
+        edges.retain(Edge::is_tracked);
+        if edges.is_empty() {
+            return Self::operation_with_layout(data, layout, Vec::new());
+        }
+        let storage = Storage::new(data);
+        let version = SavedVersion::new(&storage);
+        for edge in &mut edges {
+            edge.save_version(version.clone());
+        }
+        Self::storage_node(storage, layout, true, None, edges)
+    }
+
+    /// Returns a snapshot of the current values in logical row-major order.
+    /// Strided views materialize their values once per storage version.
+    pub fn data(&self) -> TensorData<T> {
         let layout = &self.0.layout;
         if layout.len == 0 {
-            return &[];
+            return TensorData::new(Rc::from([]), 0..0);
         }
-        if layout.contiguous {
-            return &self.0.storage[layout.offset..layout.offset + layout.len];
+        if layout.contiguous && !layout.has_transform() {
+            return TensorData::new(
+                self.0.storage.values(),
+                layout.offset..layout.offset + layout.len,
+            );
         }
-        self.0
-            .row_major
-            .get_or_init(|| self.strided_values().collect())
+        let version = self.version();
+        let mut cache = self.0.row_major.borrow_mut();
+        if let Some(entry) = cache.as_ref().filter(|entry| entry.version == version) {
+            return TensorData::new(entry.values.clone(), 0..layout.len);
+        }
+        let values: Rc<[T]> = self.copy_strided_values().into();
+        *cache = Some(RowMajorCache {
+            version,
+            values: values.clone(),
+        });
+        TensorData::new(values, 0..layout.len)
     }
 
-    fn strided_values(&self) -> impl Iterator<Item = f32> + '_ {
+    fn copy_strided_values(&self) -> Vec<T> {
         let layout = &self.0.layout;
-        (0..layout.len).map(|index| self.0.storage[layout.position(index)])
+        let storage = self.0.storage.values();
+        if let &[rows, columns] = layout.shape.as_slice() {
+            if layout.strides == [1, rows] && !layout.has_transform() {
+                return transpose(
+                    &storage[layout.offset..layout.offset + layout.len],
+                    columns,
+                    rows,
+                );
+            }
+        }
+        (0..layout.len)
+            .map(|index| layout.logical_value(storage[layout.position(index)]))
+            .collect()
     }
 
     pub fn shape(&self) -> &[usize] {
@@ -117,7 +251,19 @@ impl Tensor {
     }
 
     pub fn requires_grad(&self) -> bool {
-        self.0.requires_grad
+        autograd::tracks_gradients(self.0.as_ref())
+    }
+
+    /// Changes whether a leaf accumulates gradients and participates in new graphs.
+    pub fn requires_grad_(&self, enabled: bool) -> Result<()> {
+        check_grad_dtype::<T>(enabled)?;
+        if !self.is_leaf() && !enabled {
+            return Err(Error::InvalidArgument(
+                "only leaf tensors can disable requires_grad",
+            ));
+        }
+        self.0.requires_grad.set(enabled);
+        Ok(())
     }
 
     pub fn is_leaf(&self) -> bool {
@@ -129,21 +275,16 @@ impl Tensor {
     }
 
     /// Returns the accumulated leaf gradient in row-major order.
-    pub fn grad(&self) -> Option<Vec<f32>> {
+    pub fn grad(&self) -> Option<Vec<T>> {
         self.0.grad.borrow().clone()
+    }
+
+    pub(crate) fn has_grad(&self) -> bool {
+        self.0.grad.borrow().is_some()
     }
 
     pub fn zero_grad(&self) {
         self.0.grad.replace(None);
-    }
-
-    pub(crate) fn with_updated_data(&self, data: Vec<f32>, gradient: Vec<f32>) -> Self {
-        debug_assert!(self.is_leaf() && self.requires_grad());
-        debug_assert_eq!(data.len(), self.data().len());
-        debug_assert_eq!(gradient.len(), data.len());
-        let parameter = Self::node(data.into(), self.shape().to_vec(), true, Vec::new());
-        parameter.0.grad.replace(Some(gradient));
-        parameter
     }
 
     pub fn detach(&self) -> Self {
@@ -151,116 +292,97 @@ impl Tensor {
             self.0.storage.clone(),
             self.0.layout.clone(),
             false,
+            None,
             Vec::new(),
         )
     }
 
     /// Seeds a tensor with exactly one element with a gradient of 1.
     pub fn backward(&self) -> Result<()> {
-        self.backward_with(&[1.0])
+        if T::DTYPE.is_complex() {
+            return Err(Error::InvalidArgument(
+                "complex outputs require an explicit gradient",
+            ));
+        }
+        self.backward_with(&[T::ONE])
     }
 
     /// Backpropagates a row-major gradient with one value per output element.
     /// The graph remains available for repeated passes, which accumulate leaf gradients.
-    pub fn backward_with(&self, gradient: &[f32]) -> Result<()> {
-        if !self.requires_grad() {
-            return Err(Error::InvalidArgument("backward requires a tracked tensor"));
-        }
+    pub fn backward_with(&self, gradient: &[T]) -> Result<()> {
         check_length(self.numel(), gradient.len())?;
+        autograd::backward(&self.0, gradient)
+    }
 
-        let mut order = Vec::new();
-        let mut visited = HashSet::new();
-        let mut pending = vec![(self, false)];
-        while let Some((tensor, ready)) = pending.pop() {
-            if ready {
-                order.push(tensor);
-            } else if visited.insert(tensor.id()) {
-                pending.push((tensor, true));
-                pending.extend(tensor.0.edges.iter().map(|edge| (&edge.input, false)));
-            }
+    pub fn transpose2d(&self) -> Result<Self> {
+        if self.shape().len() != 2 {
+            return Err(Error::InvalidArgument(
+                "transpose2d expects a rank-2 tensor",
+            ));
         }
+        self.permute(&[1, 0])
+    }
+}
 
-        let mut gradients = HashMap::from([(self.id(), gradient.to_vec())]);
-        for tensor in order.into_iter().rev() {
-            let gradient = gradients
-                .remove(&tensor.id())
-                .expect("each reachable tensor receives a gradient");
-            if tensor.is_leaf() {
-                let mut stored = tensor.0.grad.borrow_mut();
-                accumulate(
-                    stored.get_or_insert_with(|| vec![0.0; gradient.len()]),
-                    &gradient,
-                );
-            }
-            for edge in &tensor.0.edges {
-                let contribution = (edge.pullback)(&gradient);
-                let entry = gradients
-                    .entry(edge.input.id())
-                    .or_insert_with(|| vec![0.0; contribution.len()]);
-                accumulate(entry, &contribution);
-            }
-        }
-        Ok(())
+impl<T: NumericElement> CpuTensor<T> {
+    pub fn scalar(value: T, requires_grad: bool) -> Self {
+        Self::node(Rc::from([value]), Vec::new(), requires_grad, Vec::new())
     }
 
     pub fn add(&self, other: &Self) -> Result<Self> {
-        self.binary(other, |left, right| left + right, |_, _| 1.0, |_, _| 1.0)
+        self.binary(other, Binary::Add)
     }
 
     pub fn sub(&self, other: &Self) -> Result<Self> {
-        self.binary(other, |left, right| left - right, |_, _| 1.0, |_, _| -1.0)
+        self.binary(other, Binary::Sub)
     }
 
     pub fn mul(&self, other: &Self) -> Result<Self> {
-        self.binary(
-            other,
-            |left, right| left * right,
-            |_, right| right,
-            |left, _| left,
-        )
+        self.binary(other, Binary::Mul)
     }
 
     pub fn div(&self, other: &Self) -> Result<Self> {
-        self.binary(
-            other,
-            |left, right| left / right,
-            |_, right| 1.0 / right,
-            |left, right| -(left / right) / right,
-        )
+        self.binary(other, Binary::Div)
     }
+}
 
+impl<T: FloatElement> CpuTensor<T> {
     pub fn exp(&self) -> Self {
-        self.unary(f32::exp, |_, output| output)
+        self.unary_output(T::OpMath::exp, |output, gradient| output * gradient)
     }
 
     pub fn log(&self) -> Self {
-        self.unary(f32::ln, |input, _| 1.0 / input)
+        self.unary_input(T::OpMath::ln, |input| T::OpMath::ONE / input)
     }
 
     pub fn sigmoid(&self) -> Self {
-        self.unary(
-            |input| 1.0 / (1.0 + (-input).exp()),
-            |_, output| output * (1.0 - output),
+        self.unary_output(
+            |input| T::OpMath::ONE / (T::OpMath::ONE + (-input).exp()),
+            |output, gradient| gradient * (output * (T::OpMath::ONE - output)),
         )
     }
 
     pub fn tanh(&self) -> Self {
-        self.unary(f32::tanh, |_, output| 1.0 - output * output)
+        self.unary_output(T::OpMath::tanh, |output, gradient| {
+            gradient * (T::OpMath::ONE - output * output)
+        })
     }
 
     /// Gaussian error linear unit using the tanh approximation.
     pub fn gelu_tanh(&self) -> Self {
-        const SCALE: f32 = 0.797_884_6;
-        const COEFFICIENT: f32 = 0.044_715;
-        fn tanh_value(value: f32) -> f32 {
-            (SCALE * (value + COEFFICIENT * value.powi(3))).tanh()
-        }
-        self.unary(
-            |value| 0.5 * value * (1.0 + tanh_value(value)),
-            |value, _| {
+        let scale = T::OpMath::from_f64(0.797_884_560_802_865_4);
+        let coefficient = T::OpMath::from_f64(0.044_715);
+        let half = T::OpMath::from_f64(0.5);
+        let three = T::OpMath::from_f64(3.0);
+        let tanh_value =
+            move |value: T::OpMath| (scale * (value + coefficient * value.powi(3))).tanh();
+        self.unary_input(
+            move |value| half * value * (T::OpMath::ONE + tanh_value(value)),
+            move |value| {
                 let tanh = tanh_value(value);
-                let slope = SCALE * (1.0 + 3.0 * COEFFICIENT * value * value);
-                0.5 * (1.0 + tanh) + 0.5 * value * (1.0 - tanh * tanh) * slope
+                let slope = scale * (T::OpMath::ONE + three * coefficient * value * value);
+                half * (T::OpMath::ONE + tanh)
+                    + half * value * (T::OpMath::ONE - tanh * tanh) * slope
             },
         )
     }
@@ -286,68 +408,129 @@ impl Tensor {
         let mut shape = index_shape.to_vec();
         shape.push(width);
         let mut values = Vec::with_capacity(numel(&shape)?);
-        for &index in indices {
-            let start = index * width;
-            values.extend_from_slice(&self.data()[start..start + width]);
+        if width != 0 && !indices.is_empty() {
+            let input: &[T] = &self.data();
+            for &index in indices {
+                let start = index * width;
+                values.extend_from_slice(&input[start..start + width]);
+            }
         }
-        let size = self.data().len();
+        let size = self.numel();
         let indices = indices.to_vec();
         let edge = Edge::new(self, move |upstream| {
-            let mut grad = vec![0.0; size];
+            let mut grad = vec![T::OpMath::ZERO; size];
             if width != 0 {
                 for (&index, row) in indices.iter().zip(upstream.chunks_exact(width)) {
                     if Some(index) != padding_idx {
                         let start = index * width;
-                        accumulate(&mut grad[start..start + width], row);
+                        for (total, &value) in grad[start..start + width].iter_mut().zip(row) {
+                            *total += value.to_opmath();
+                        }
                     }
                 }
             }
-            grad
+            grad.into_iter().map(T::from_opmath).collect()
         });
         Ok(Self::operation(values.into(), shape, vec![edge]))
     }
 
-    fn unary(&self, forward: fn(f32) -> f32, derivative: fn(f32, f32) -> f32) -> Self {
-        let values: Vec<_> = self.data().iter().copied().map(forward).collect();
-        let values: Rc<[f32]> = values.into();
+    fn unary_input(
+        &self,
+        forward: impl Fn(T::OpMath) -> T::OpMath,
+        derivative: impl Fn(T::OpMath) -> T::OpMath + 'static,
+    ) -> Self {
+        let values: Rc<[T]> = self
+            .data()
+            .iter()
+            .map(|&input| T::from_opmath(forward(input.to_opmath())))
+            .collect();
         let input = self.clone();
-        let output = values.clone();
         let edge = Edge::new(self, move |gradient| {
             input
                 .data()
                 .iter()
-                .zip(output.iter())
                 .zip(gradient)
-                .map(|((&input, &output), &grad)| grad * derivative(input, output))
+                .map(|(&input, &grad)| {
+                    T::from_opmath(grad.to_opmath() * derivative(input.to_opmath()))
+                })
                 .collect()
-        });
+        })
+        .saving(&[self]);
         Self::operation(values, self.shape().to_vec(), vec![edge])
     }
 
-    fn binary(
+    fn unary_output(
+        &self,
+        forward: fn(T::OpMath) -> T::OpMath,
+        backward: BinaryKernel<T::OpMath>,
+    ) -> Self {
+        let values: Rc<[T]> = self
+            .data()
+            .iter()
+            .map(|&input| T::from_opmath(forward(input.to_opmath())))
+            .collect();
+        let output = values.clone();
+        let edge = Edge::new(self, move |gradient| {
+            output
+                .iter()
+                .zip(gradient)
+                .map(|(&value, &grad)| {
+                    T::from_opmath(backward(value.to_opmath(), grad.to_opmath()))
+                })
+                .collect()
+        });
+        Self::operation_saving_output(values, self.shape().to_vec(), edge)
+    }
+}
+
+impl<T: NumericElement> CpuTensor<T> {
+    fn binary(&self, other: &Self, op: Binary) -> Result<Self> {
+        self.binary_saving(
+            other,
+            op,
+            &SavedVersion::new(&self.0.storage),
+            &SavedVersion::new(&other.0.storage),
+            None,
+        )
+    }
+
+    fn binary_saving(
         &self,
         other: &Self,
-        forward: fn(f32, f32) -> f32,
-        grad_left: fn(f32, f32) -> f32,
-        grad_right: fn(f32, f32) -> f32,
+        op: Binary,
+        left_version: &SavedVersion,
+        right_version: &SavedVersion,
+        right_scalar: Option<f64>,
     ) -> Result<Self> {
+        if T::DTYPE == DType::C32 && op == Binary::Div {
+            return Err(Error::InvalidArgument(
+                "CPU complex32 division is unsupported",
+            ));
+        }
+        let (forward, grad_left, grad_right) = op.kernels::<T::OpMath>();
         let shape = broadcast_shape(self.shape(), other.shape())?;
         let count = numel(&shape)?;
-        let mut values = Vec::with_capacity(count);
-        let mut left_terms = self.requires_grad().then(|| Vec::with_capacity(count));
-        let mut right_terms = other.requires_grad().then(|| Vec::with_capacity(count));
+        let layout =
+            layout::Layout::iterator_dense(shape, count, &[&self.0.layout, &other.0.layout]);
+        let shape = &layout.shape;
+        let mut values = vec![T::ZERO; count];
+        let recording = is_grad_enabled();
+        let mut left_terms = (recording && self.requires_grad()).then(|| Vec::with_capacity(count));
+        let mut right_terms =
+            (recording && other.requires_grad()).then(|| Vec::with_capacity(count));
+        let right_scalar = right_scalar.map(T::OpMath::from_f64);
 
         if count != 0 {
             let left_strides = broadcast_strides(self.shape(), shape.len());
             let right_strides = broadcast_strides(other.shape(), shape.len());
-            let left_data = self.data();
-            let right_data = other.data();
+            let left_data: &[T] = &self.data();
+            let right_data: &[T] = &other.data();
             for index in 0..count {
-                let left_index = broadcast_index(index, &shape, &left_strides);
-                let right_index = broadcast_index(index, &shape, &right_strides);
-                let left = left_data[left_index];
-                let right = right_data[right_index];
-                values.push(forward(left, right));
+                let left_index = broadcast_index(index, shape, &left_strides);
+                let right_index = broadcast_index(index, shape, &right_strides);
+                let left = left_data[left_index].to_opmath();
+                let right = right_scalar.unwrap_or_else(|| right_data[right_index].to_opmath());
+                values[layout.position(index)] = T::from_opmath(forward(left, right));
                 if let Some(terms) = &mut left_terms {
                     terms.push((left_index, grad_left(left, right)));
                 }
@@ -357,66 +540,82 @@ impl Tensor {
             }
         }
 
-        let edges = [(self, left_terms), (other, right_terms)]
-            .into_iter()
-            .filter_map(|(input, terms)| {
-                terms.map(|terms| {
-                    let size = input.data().len();
-                    Edge::new(input, move |gradient| {
-                        let mut result = vec![0.0; size];
-                        for (&(index, factor), &value) in terms.iter().zip(gradient) {
-                            result[index] += factor * value;
-                        }
-                        result
-                    })
+        let (left_saved, right_saved): (&[&SavedVersion], &[&SavedVersion]) = match op {
+            Binary::Add | Binary::Sub => (&[], &[]),
+            Binary::Mul => (&[right_version], &[left_version]),
+            Binary::Div => (&[right_version], &[left_version, right_version]),
+        };
+        let edges = [
+            (self, left_terms, left_saved, false),
+            (other, right_terms, right_saved, op == Binary::Sub),
+        ]
+        .into_iter()
+        .filter_map(|(input, terms, saved, negate)| {
+            terms.map(|terms| {
+                let size = input.numel();
+                Edge::new(input, move |gradient| {
+                    let mut result = vec![T::OpMath::ZERO; size];
+                    for (&(index, factor), &value) in terms.iter().zip(gradient) {
+                        let element = match op {
+                            Binary::Add => value,
+                            Binary::Sub if negate => -value,
+                            Binary::Sub => value,
+                            _ => T::from_opmath(factor * value.to_opmath()),
+                        };
+                        result[index] += element.to_opmath();
+                    }
+                    result.into_iter().map(T::from_opmath).collect()
                 })
+                .saving_versions(saved)
             })
-            .collect();
-        Ok(Self::operation(values.into(), shape, edges))
+        })
+        .collect();
+        Ok(Self::operation_with_layout(values.into(), layout, edges))
     }
+}
 
+impl<T: FloatElement> CpuTensor<T> {
     pub fn relu(&self) -> Self {
-        let values: Vec<_> = self
-            .data()
-            .iter()
-            .map(|&value| if value < 0.0 { 0.0 } else { value })
-            .collect();
-        let input = self.clone();
-        let edge = Edge::new(self, move |gradient| {
-            input
-                .data()
-                .iter()
-                .zip(gradient)
-                .map(|(&value, &grad)| if value <= 0.0 { 0.0 } else { grad })
-                .collect()
-        });
-        Self::operation(values.into(), self.shape().to_vec(), vec![edge])
+        self.unary_output(relu_value, |value, grad| {
+            if value <= T::OpMath::ZERO {
+                T::OpMath::ZERO
+            } else {
+                grad
+            }
+        })
     }
+}
 
+impl<T: NumericElement> CpuTensor<T> {
     pub fn sum(&self) -> Self {
-        self.reduce(self.data().iter().sum(), 1.0)
+        self.reduce(
+            self.data().iter().map(|&value| value.to_opmath()).sum(),
+            T::OpMath::ONE,
+        )
     }
 
     pub fn mean(&self) -> Self {
-        let count = self.data().len() as f32;
-        self.reduce(self.data().iter().sum::<f32>() / count, 1.0 / count)
+        let count = T::OpMath::from_f64(self.numel() as f64);
+        self.reduce(
+            self.data()
+                .iter()
+                .map(|&value| value.to_opmath())
+                .sum::<T::OpMath>()
+                / count,
+            T::OpMath::ONE / count,
+        )
     }
 
-    fn reduce(&self, value: f32, factor: f32) -> Self {
-        let size = self.data().len();
-        let edge = Edge::new(self, move |gradient| vec![gradient[0] * factor; size]);
-        Self::operation(Rc::from([value]), Vec::new(), vec![edge])
+    fn reduce(&self, value: T::OpMath, factor: T::OpMath) -> Self {
+        let size = self.numel();
+        let edge = Edge::new(self, move |gradient| {
+            vec![T::from_opmath(gradient[0].to_opmath() * factor); size]
+        });
+        Self::operation(Rc::from([T::from_opmath(value)]), Vec::new(), vec![edge])
     }
+}
 
-    pub fn transpose2d(&self) -> Result<Self> {
-        if self.shape().len() != 2 {
-            return Err(Error::InvalidArgument(
-                "transpose2d expects a rank-2 tensor",
-            ));
-        }
-        self.permute(&[1, 0])
-    }
-
+impl<T: FloatElement> CpuTensor<T> {
     /// Mean cross-entropy for class-index targets and logits shaped [classes] or [batch, classes].
     pub fn cross_entropy(&self, targets: &[usize]) -> Result<Self> {
         let (batch, classes) = match *self.shape() {
@@ -439,38 +638,91 @@ impl Tensor {
             }
         }
 
-        let mut loss = 0.0;
-        let mut derivatives = Vec::with_capacity(self.data().len());
-        for (index, &label) in targets.iter().enumerate() {
-            let start = index * classes;
-            let row = &self.data()[start..start + classes];
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let exponents = row.iter().map(|&value| (value - max).exp());
-            let normalizer: f32 = exponents.clone().sum();
-            loss += (max - row[label]) + normalizer.ln();
-            derivatives.extend(exponents.map(|value| value / normalizer));
-            derivatives[start + label] -= 1.0;
+        if matches!(T::DTYPE, DType::F16 | DType::BF16) {
+            return self.reduced_cross_entropy(targets, classes);
         }
 
-        let count = batch as f32;
+        let mut loss = T::OpMath::ZERO;
+        let mut derivatives = Vec::with_capacity(self.numel());
+        let data: &[T] = &self.data();
+        for (index, &label) in targets.iter().enumerate() {
+            let start = index * classes;
+            let row = &data[start..start + classes];
+            let max = row
+                .iter()
+                .map(|&v| v.to_opmath())
+                .fold(T::OpMath::NEG_INFINITY, T::OpMath::max);
+            let exponents = row.iter().map(|&value| (value.to_opmath() - max).exp());
+            let normalizer: T::OpMath = exponents.clone().sum();
+            loss += (max - row[label].to_opmath()) + normalizer.ln();
+            derivatives.extend(exponents.map(|value| value / normalizer));
+            derivatives[start + label] -= T::OpMath::ONE;
+        }
+
+        let count = T::OpMath::from_f64(batch as f64);
         let edge = Edge::new(self, move |gradient| {
             derivatives
                 .iter()
-                .map(|&value| value * (gradient[0] / count))
+                .map(|&value| T::from_opmath(value * (gradient[0].to_opmath() / count)))
                 .collect()
         });
         Ok(Self::operation(
-            Rc::from([loss / count]),
+            Rc::from([T::from_opmath(loss / count)]),
             Vec::new(),
             vec![edge],
         ))
     }
+
+    fn reduced_cross_entropy(&self, targets: &[usize], classes: usize) -> Result<Self> {
+        let probabilities = self.log_softmax(-1)?;
+        let data = probabilities.data();
+        let mut sums = [T::ZERO; 8];
+        let batch = targets.len();
+        let log2 = usize::BITS - batch.saturating_sub(1).leading_zeros();
+        let step = (log2 / sums.len() as u32).max(4);
+        let mask = (1usize << step) - 1;
+
+        // The CPU negative log-likelihood kernel combines partial sums in
+        // the storage dtype, so the order of accumulation affects rounding.
+        for (row, &target) in targets.iter().enumerate() {
+            sums[0] -= data[row * classes + target];
+            for level in 0..sums.len() - 1 {
+                if row & (mask << (level as u32 * step)) != 0 {
+                    break;
+                }
+                let value = sums[level];
+                sums[level + 1] += value;
+                sums[level] = T::ZERO;
+            }
+        }
+        let weight = T::from_f64(batch as f64);
+        let loss = sums.into_iter().fold(T::ZERO, |total, sum| total + sum) / weight;
+        let size = self.numel();
+        let targets = targets.to_vec();
+        let edge = Edge::new(&probabilities, move |upstream| {
+            let mut gradient = vec![T::ZERO; size];
+            let scale = -(upstream[0] / weight);
+            for (row, &target) in targets.iter().enumerate() {
+                gradient[row * classes + target] = scale;
+            }
+            gradient
+        });
+        Ok(Self::operation(Rc::from([loss]), Vec::new(), vec![edge]))
+    }
 }
 
-fn accumulate(target: &mut [f32], source: &[f32]) {
+fn relu_value<T: FloatMath>(value: T) -> T {
+    if value < T::ZERO {
+        T::ZERO
+    } else {
+        value
+    }
+}
+
+fn accumulate<T: TensorElement>(target: &mut [T], source: &[T]) {
     debug_assert_eq!(target.len(), source.len());
     for (target, source) in target.iter_mut().zip(source) {
-        *target += source;
+        *target = target.accumulate(*source);
     }
 }
 
@@ -514,8 +766,8 @@ fn broadcast_index(mut index: usize, shape: &[usize], strides: &[usize]) -> usiz
     offset
 }
 
-fn transpose(values: &[f32], rows: usize, columns: usize) -> Vec<f32> {
-    let mut result = vec![0.0; values.len()];
+fn transpose<T: TensorElement>(values: &[T], rows: usize, columns: usize) -> Vec<T> {
+    let mut result = vec![T::ZERO; values.len()];
     if !values.is_empty() {
         for row in 0..rows {
             for column in 0..columns {
@@ -524,4 +776,17 @@ fn transpose(values: &[f32], rows: usize, columns: usize) -> Vec<f32> {
         }
     }
     result
+}
+
+fn check_grad_dtype<T: TensorElement>(requires_grad: bool) -> Result<()> {
+    check_requires_grad(T::DTYPE, requires_grad)
+}
+
+fn check_requires_grad(dtype: DType, requires_grad: bool) -> Result<()> {
+    if requires_grad && !dtype.is_differentiable() {
+        return Err(Error::InvalidArgument(
+            "only floating-point or complex tensors can require gradients",
+        ));
+    }
+    Ok(())
 }

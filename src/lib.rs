@@ -1,6 +1,9 @@
-//! Contiguous CPU tensors, reverse-mode automatic differentiation, and basic training in Rust.
+//! Strided CPU and Meta tensors, reverse-mode automatic differentiation, and training in Rust.
 
 mod dense;
+mod device;
+mod dtype;
+mod grad_mode;
 mod tensor;
 
 pub mod checkpoint;
@@ -8,7 +11,16 @@ pub mod nn;
 pub mod optim;
 
 pub use dense::{BoolTensor, DenseTensor, IndexTensor};
-pub use tensor::Tensor;
+pub use device::Device;
+pub use dtype::{
+    BFloat16, Complex, Complex32, Complex64, ComplexFloat16, DType, Float16, FloatElement,
+    FloatMath, NumericElement, NumericMath, ScalarValue, TensorElement,
+};
+pub use grad_mode::{enable_grad, is_grad_enabled, no_grad};
+pub use tensor::{
+    CpuTensor, DivisionRounding, IndexedReduction, MetaTensor, QuantileInterpolation, Tensor,
+    TensorData, TypedTensor,
+};
 
 use std::error;
 use std::fmt;
@@ -31,6 +43,16 @@ pub enum Error {
         label: usize,
         classes: usize,
     },
+    ModifiedInPlace {
+        expected: u64,
+        actual: u64,
+    },
+    UnsupportedDevice(Device),
+    DeviceMismatch {
+        left: Device,
+        right: Device,
+    },
+    NoData,
     InvalidArgument(&'static str),
 }
 
@@ -54,6 +76,20 @@ impl fmt::Display for Error {
                     "target {index} has label {label} outside 0..{classes}"
                 )
             }
+            Self::ModifiedInPlace { expected, actual } => {
+                write!(
+                    formatter,
+                    "a tensor needed for backward was modified in place (expected version {expected}, found {actual})"
+                )
+            }
+            Self::UnsupportedDevice(device) => write!(formatter, "device {device} is unsupported"),
+            Self::DeviceMismatch { left, right } => {
+                write!(
+                    formatter,
+                    "tensors are on different devices ({left} and {right})"
+                )
+            }
+            Self::NoData => formatter.write_str("cannot copy values out of a meta tensor"),
             Self::InvalidArgument(message) => formatter.write_str(message),
         }
     }

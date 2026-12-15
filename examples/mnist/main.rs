@@ -145,7 +145,7 @@ fn evaluate(
             correct += usize::from(class(row) == label);
         }
         if let Some(writer) = &mut logits_out {
-            for value in logits.data() {
+            for value in logits.data().iter() {
                 writer.write_all(&value.to_le_bytes())?;
             }
         }

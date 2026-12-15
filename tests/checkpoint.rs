@@ -55,7 +55,7 @@ fn serializes_frozen_and_trainable_tensors_without_gradients() -> Result<(), Che
 #[test]
 fn rejects_malformed_descriptors_and_unindexed_payloads() {
     let headers = [
-        r#"{"x":{"dtype":"I32","shape":[1],"data_offsets":[0,4]}}"#,
+        r#"{"x":{"dtype":"C128","shape":[1],"data_offsets":[0,16]}}"#,
         r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[1,5]}}"#,
         r#"{"x":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#,
         r#"{"x":{"dtype":"F32","shape":[1],"shape":[1],"data_offsets":[0,4]}}"#,

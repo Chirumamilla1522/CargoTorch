@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
-use super::{Edge, Tensor};
-use crate::{numel, Error, Result};
+use super::{CpuTensor, Edge};
+use crate::{is_grad_enabled, numel, Error, FloatElement, Result, TensorElement};
 
 /// Numeric padding is symmetric. Each pair is ordered as height, width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,7 @@ impl MaxPool2dOptions {
     }
 }
 
-impl Tensor {
+impl<T: FloatElement> CpuTensor<T> {
     /// Cross-correlates CHW or NCHW input with OIHW weights on the CPU.
     pub fn conv2d(
         &self,
@@ -89,16 +89,17 @@ impl Tensor {
             height,
             width,
         });
-        let mut values = vec![0.0; numel(&shape)?];
-        let input_values = self.data();
-        let weight_values = weight.data();
+        let mut values = vec![T::OpMath::ZERO; numel(&shape)?];
+        let input_values: &[T] = &self.data();
+        let weight_values: &[T] = &weight.data();
         layout.visit(|output, input, kernel| {
-            values[output] += input_values[input] * weight_values[kernel];
+            values[output] += input_values[input].to_opmath() * weight_values[kernel].to_opmath();
         });
         if let Some(bias) = bias {
+            let bias: &[T] = &bias.data();
             for (channel, plane) in layout.output_planes_mut(&mut values) {
                 for value in plane {
-                    *value += bias.data()[channel];
+                    *value += bias[channel].to_opmath();
                 }
             }
         }
@@ -109,12 +110,13 @@ impl Tensor {
             let layout = layout.clone();
             let size = self.numel();
             edges.push(Edge::new(self, move |gradient| {
-                let saved_weight = saved_weight.data();
-                let mut input_grad = vec![0.0; size];
+                let saved_weight: &[T] = &saved_weight.data();
+                let mut input_grad = vec![T::OpMath::ZERO; size];
                 layout.visit(|output, input, kernel| {
-                    input_grad[input] += gradient[output] * saved_weight[kernel];
+                    input_grad[input] +=
+                        gradient[output].to_opmath() * saved_weight[kernel].to_opmath();
                 });
-                input_grad
+                input_grad.into_iter().map(T::from_opmath).collect()
             }));
         }
         if weight.requires_grad() {
@@ -122,29 +124,41 @@ impl Tensor {
             let layout = layout.clone();
             let size = weight.numel();
             edges.push(Edge::new(weight, move |gradient| {
-                let saved_input = saved_input.data();
-                let mut weight_grad = vec![0.0; size];
+                let saved_input: &[T] = &saved_input.data();
+                let mut weight_grad = vec![T::OpMath::ZERO; size];
                 layout.visit(|output, input, kernel| {
-                    weight_grad[kernel] += gradient[output] * saved_input[input];
+                    weight_grad[kernel] +=
+                        gradient[output].to_opmath() * saved_input[input].to_opmath();
                 });
-                weight_grad
+                weight_grad.into_iter().map(T::from_opmath).collect()
             }));
         }
         if let Some(bias) = bias.filter(|bias| bias.requires_grad()) {
             edges.push(Edge::new(bias, move |gradient| {
-                let mut bias_grad = vec![0.0; out_channels];
+                let mut bias_grad = vec![T::OpMath::ZERO; out_channels];
                 if !gradient.is_empty() {
                     for (index, plane) in gradient
                         .chunks_exact(height.output * width.output)
                         .enumerate()
                     {
-                        bias_grad[index % out_channels] += plane.iter().sum::<f32>();
+                        bias_grad[index % out_channels] += plane
+                            .iter()
+                            .map(|&value| value.to_opmath())
+                            .sum::<T::OpMath>();
                     }
                 }
-                bias_grad
+                bias_grad.into_iter().map(T::from_opmath).collect()
             }));
         }
-        Ok(Self::operation(values.into(), shape, edges))
+        let edges = edges
+            .into_iter()
+            .map(|edge| edge.saving(&[self, weight]))
+            .collect();
+        Ok(Self::operation(
+            values.into_iter().map(T::from_opmath).collect(),
+            shape,
+            edges,
+        ))
     }
 
     /// Pools CHW or NCHW input and routes gradients to each window's maximum.
@@ -167,13 +181,14 @@ impl Tensor {
         let shape = input.output_shape(input.channels, height.output, width.output);
         let size = numel(&shape)?;
         let mut values = Vec::with_capacity(size);
-        let mut winners = self.requires_grad().then(|| Vec::with_capacity(size));
+        let mut winners =
+            (is_grad_enabled() && self.requires_grad()).then(|| Vec::with_capacity(size));
         if input.batch != 0 {
             let plane_size = input.height * input.width;
             for (plane_index, plane) in self.data().chunks_exact(plane_size).enumerate() {
                 for y in 0..height.output {
                     for x in 0..width.output {
-                        let mut maximum = f32::NEG_INFINITY;
+                        let mut maximum = T::NEG_INFINITY;
                         let mut winner = None;
                         for (_, row) in height.coords(y) {
                             for (_, col) in width.coords(x) {
@@ -195,16 +210,19 @@ impl Tensor {
         }
         let mut edges = Vec::new();
         if let Some(winners) = winners {
-            let size = self.data().len();
-            edges.push(Edge::new(self, move |gradient| {
-                let mut input_grad = vec![0.0; size];
-                for (winner, &value) in winners.iter().zip(gradient) {
-                    if let Some(index) = winner {
-                        input_grad[*index] += value;
+            let size = self.numel();
+            edges.push(
+                Edge::new(self, move |gradient| {
+                    let mut input_grad = vec![T::OpMath::ZERO; size];
+                    for (winner, &value) in winners.iter().zip(gradient) {
+                        if let Some(index) = winner {
+                            input_grad[*index] += value.to_opmath();
+                        }
                     }
-                }
-                input_grad
-            }));
+                    input_grad.into_iter().map(T::from_opmath).collect()
+                })
+                .saving(&[self]),
+            );
         }
         Ok(Self::operation(values.into(), shape, edges))
     }
@@ -387,10 +405,10 @@ impl Convolution {
         }
     }
 
-    fn output_planes_mut<'a>(
+    fn output_planes_mut<'a, T: 'a>(
         &self,
-        values: &'a mut [f32],
-    ) -> impl Iterator<Item = (usize, &'a mut [f32])> {
+        values: &'a mut [T],
+    ) -> impl Iterator<Item = (usize, &'a mut [T])> {
         let plane = if values.is_empty() {
             1
         } else {

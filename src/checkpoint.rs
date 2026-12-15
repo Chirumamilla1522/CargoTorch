@@ -1,4 +1,4 @@
-//! Load and serialize named F32, I64, and BOOL tensors in the SafeTensors format.
+//! Load and serialize named CPU tensors in the SafeTensors format.
 
 mod header;
 
@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write};
 use std::ops::Range;
 
-use crate::{numel, BoolTensor, Error, IndexTensor, Tensor};
+use crate::{
+    numel, BFloat16, BoolTensor, Complex32, DType, Error, Float16, IndexTensor, Tensor, TypedTensor,
+};
 use header::{write_string, Json};
 
 const MAX_HEADER_SIZE: usize = 100_000_000;
@@ -40,42 +42,44 @@ impl From<Error> for CheckpointError {
 
 #[derive(Debug)]
 struct Entry {
-    dtype: Dtype,
+    dtype: DType,
     shape: Vec<usize>,
     bytes: Range<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dtype {
-    F32,
-    I64,
-    Bool,
-}
-
-impl Dtype {
-    fn from_name(name: &str) -> Option<Self> {
+impl DType {
+    fn from_safetensors_name(name: &str) -> Option<Self> {
         match name {
-            "F32" => Some(Self::F32),
-            "I64" => Some(Self::I64),
             "BOOL" => Some(Self::Bool),
+            "U8" => Some(Self::U8),
+            "I8" => Some(Self::I8),
+            "I16" => Some(Self::I16),
+            "I32" => Some(Self::I32),
+            "F16" => Some(Self::F16),
+            "BF16" => Some(Self::BF16),
+            "F32" => Some(Self::F32),
+            "F64" => Some(Self::F64),
+            "I64" => Some(Self::I64),
+            "C64" => Some(Self::C64),
             _ => None,
         }
     }
 
-    fn name(self) -> &'static str {
-        match self {
-            Self::F32 => "F32",
-            Self::I64 => "I64",
+    fn safetensors_name(self) -> Option<&'static str> {
+        Some(match self {
             Self::Bool => "BOOL",
-        }
-    }
-
-    fn bytes(self) -> usize {
-        match self {
-            Self::F32 => 4,
-            Self::I64 => 8,
-            Self::Bool => 1,
-        }
+            Self::U8 => "U8",
+            Self::I8 => "I8",
+            Self::I16 => "I16",
+            Self::I32 => "I32",
+            Self::I64 => "I64",
+            Self::F16 => "F16",
+            Self::BF16 => "BF16",
+            Self::F32 => "F32",
+            Self::F64 => "F64",
+            Self::C64 => "C64",
+            Self::C32 | Self::C128 => return None,
+        })
     }
 }
 
@@ -84,6 +88,7 @@ pub enum CheckpointTensor<'a> {
     F32(&'a Tensor),
     I64(&'a IndexTensor),
     Bool(&'a BoolTensor),
+    Typed(&'a TypedTensor),
 }
 
 impl CheckpointTensor<'_> {
@@ -92,14 +97,16 @@ impl CheckpointTensor<'_> {
             Self::F32(tensor) => tensor.shape(),
             Self::I64(tensor) => tensor.shape(),
             Self::Bool(tensor) => tensor.shape(),
+            Self::Typed(tensor) => tensor.shape(),
         }
     }
 
-    fn dtype(&self) -> Dtype {
+    fn dtype(&self) -> DType {
         match self {
-            Self::F32(_) => Dtype::F32,
-            Self::I64(_) => Dtype::I64,
-            Self::Bool(_) => Dtype::Bool,
+            Self::F32(_) => DType::F32,
+            Self::I64(_) => DType::I64,
+            Self::Bool(_) => DType::Bool,
+            Self::Typed(tensor) => tensor.dtype(),
         }
     }
 
@@ -108,6 +115,39 @@ impl CheckpointTensor<'_> {
             Self::F32(tensor) => bytes.extend(tensor.data().iter().flat_map(|v| v.to_le_bytes())),
             Self::I64(tensor) => bytes.extend(tensor.data().iter().flat_map(|v| v.to_le_bytes())),
             Self::Bool(tensor) => bytes.extend(tensor.data().iter().map(|&v| u8::from(v))),
+            Self::Typed(tensor) => {
+                macro_rules! encode {
+                    ($values:expr) => {
+                        bytes.extend($values.data().iter().flat_map(|value| value.to_le_bytes()))
+                    };
+                }
+                match tensor {
+                    TypedTensor::Bool(values) => {
+                        bytes.extend(values.data().iter().map(|&v| u8::from(v)))
+                    }
+                    TypedTensor::U8(values) => bytes.extend_from_slice(&values.data()),
+                    TypedTensor::I8(values) => encode!(values),
+                    TypedTensor::I16(values) => encode!(values),
+                    TypedTensor::I32(values) => encode!(values),
+                    TypedTensor::I64(values) => encode!(values),
+                    TypedTensor::F16(values) => encode!(values),
+                    TypedTensor::BF16(values) => encode!(values),
+                    TypedTensor::F32(values) => encode!(values),
+                    TypedTensor::F64(values) => encode!(values),
+                    TypedTensor::C64(values) => {
+                        bytes.extend(values.data().iter().flat_map(|value| {
+                            value
+                                .re
+                                .to_le_bytes()
+                                .into_iter()
+                                .chain(value.im.to_le_bytes())
+                        }))
+                    }
+                    TypedTensor::C32(_) | TypedTensor::C128(_) | TypedTensor::Meta(_) => {
+                        unreachable!("validated checkpoint tensor")
+                    }
+                }
+            }
         }
     }
 }
@@ -188,8 +228,59 @@ impl<'a> Checkpoint<'a> {
         self.entries.contains_key(name)
     }
 
+    pub fn dtype(&self, name: &str) -> Result<DType, CheckpointError> {
+        Ok(self.entry(name)?.dtype)
+    }
+
+    /// Decodes a tensor with its checkpoint dtype and shape.
+    pub fn typed_tensor(
+        &self,
+        name: &str,
+        requires_grad: bool,
+    ) -> Result<TypedTensor, CheckpointError> {
+        let entry = self.entry(name)?;
+        let shape = &entry.shape;
+        let data = &self.data[entry.bytes.clone()];
+        macro_rules! decode {
+            ($type:ty) => {{
+                let values: Vec<$type> = data
+                    .chunks_exact(std::mem::size_of::<$type>())
+                    .map(|bytes| {
+                        <$type>::from_le_bytes(bytes.try_into().expect("validated dtype width"))
+                    })
+                    .collect();
+                TypedTensor::new(values, shape, requires_grad)?
+            }};
+        }
+        Ok(match entry.dtype {
+            DType::Bool => TypedTensor::new(decode_bool(name, data)?, shape, requires_grad)?,
+            DType::U8 => TypedTensor::new(data.to_vec(), shape, requires_grad)?,
+            DType::I8 => decode!(i8),
+            DType::I16 => decode!(i16),
+            DType::I32 => decode!(i32),
+            DType::I64 => decode!(i64),
+            DType::F16 => decode!(Float16),
+            DType::BF16 => decode!(BFloat16),
+            DType::F32 => decode!(f32),
+            DType::F64 => decode!(f64),
+            DType::C64 => TypedTensor::new(
+                data.chunks_exact(8)
+                    .map(|bytes| {
+                        Complex32::new(
+                            f32::from_le_bytes(bytes[..4].try_into().expect("real component")),
+                            f32::from_le_bytes(bytes[4..].try_into().expect("imaginary component")),
+                        )
+                    })
+                    .collect(),
+                shape,
+                requires_grad,
+            )?,
+            DType::C32 | DType::C128 => unreachable!("validated checkpoint dtype"),
+        })
+    }
+
     pub fn tensor(&self, name: &str, requires_grad: bool) -> Result<Tensor, CheckpointError> {
-        let (shape, data) = self.typed_data(name, Dtype::F32)?;
+        let (shape, data) = self.typed_data(name, DType::F32, "expected dtype F32")?;
         let data = data
             .chunks_exact(4)
             .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four-byte chunk")))
@@ -198,7 +289,7 @@ impl<'a> Checkpoint<'a> {
     }
 
     pub fn index_tensor(&self, name: &str) -> Result<IndexTensor, CheckpointError> {
-        let (shape, data) = self.typed_data(name, Dtype::I64)?;
+        let (shape, data) = self.typed_data(name, DType::I64, "expected dtype I64")?;
         let data = data
             .chunks_exact(8)
             .map(|bytes| i64::from_le_bytes(bytes.try_into().expect("eight-byte chunk")))
@@ -207,38 +298,44 @@ impl<'a> Checkpoint<'a> {
     }
 
     pub fn bool_tensor(&self, name: &str) -> Result<BoolTensor, CheckpointError> {
-        let (shape, data) = self.typed_data(name, Dtype::Bool)?;
-        let data = data
-            .iter()
-            .map(|byte| match byte {
-                0 => Ok(false),
-                1 => Ok(true),
-                _ => Err(CheckpointError::Tensor {
-                    name: name.into(),
-                    issue: "invalid BOOL byte",
-                }),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(BoolTensor::new(data, shape)?)
+        let (shape, data) = self.typed_data(name, DType::Bool, "expected dtype BOOL")?;
+        Ok(BoolTensor::new(decode_bool(name, data)?, shape)?)
     }
 
-    fn typed_data(&self, name: &str, dtype: Dtype) -> Result<(&[usize], &[u8]), CheckpointError> {
-        let entry = self
-            .entries
+    fn entry(&self, name: &str) -> Result<&Entry, CheckpointError> {
+        self.entries
             .get(name)
-            .ok_or_else(|| CheckpointError::MissingTensor(name.into()))?;
+            .ok_or_else(|| CheckpointError::MissingTensor(name.into()))
+    }
+
+    fn typed_data(
+        &self,
+        name: &str,
+        dtype: DType,
+        issue: &'static str,
+    ) -> Result<(&[usize], &[u8]), CheckpointError> {
+        let entry = self.entry(name)?;
         if entry.dtype != dtype {
             return Err(CheckpointError::Tensor {
                 name: name.into(),
-                issue: match dtype {
-                    Dtype::F32 => "expected dtype F32",
-                    Dtype::I64 => "expected dtype I64",
-                    Dtype::Bool => "expected dtype BOOL",
-                },
+                issue,
             });
         }
         Ok((&entry.shape, &self.data[entry.bytes.clone()]))
     }
+}
+
+fn decode_bool(name: &str, data: &[u8]) -> Result<Vec<bool>, CheckpointError> {
+    data.iter()
+        .map(|byte| match byte {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(CheckpointError::Tensor {
+                name: name.into(),
+                issue: "invalid BOOL byte",
+            }),
+        })
+        .collect()
 }
 
 fn parse_entry(json: &mut Json<'_>, name: &str) -> Result<Entry, CheckpointError> {
@@ -260,7 +357,7 @@ fn parse_entry(json: &mut Json<'_>, name: &str) -> Result<Entry, CheckpointError
     })?;
     let dtype = dtype
         .as_deref()
-        .and_then(Dtype::from_name)
+        .and_then(DType::from_safetensors_name)
         .ok_or_else(|| issue("missing or unsupported dtype"))?;
     let shape = shape.ok_or_else(|| issue("missing shape"))?;
     let offsets = offsets.ok_or_else(|| issue("missing data offsets"))?;
@@ -268,7 +365,7 @@ fn parse_entry(json: &mut Json<'_>, name: &str) -> Result<Entry, CheckpointError
         return Err(issue("expected two data offsets"));
     };
     let size = numel(&shape)?
-        .checked_mul(dtype.bytes())
+        .checked_mul(dtype.item_size())
         .ok_or(Error::ShapeOverflow)?;
     if end.checked_sub(start) != Some(size) {
         return Err(issue("byte length does not match shape and dtype"));
@@ -291,12 +388,15 @@ pub fn to_bytes<'a>(
     )
 }
 
-/// Serializes named F32, I64, and BOOL tensors in a single checkpoint.
+/// Serializes named tensors of supported CPU dtypes in a single checkpoint.
 pub fn to_bytes_typed<'a>(
     tensors: impl IntoIterator<Item = (&'a str, CheckpointTensor<'a>)>,
 ) -> Result<Vec<u8>, CheckpointError> {
     let mut entries = BTreeMap::new();
     for (name, tensor) in tensors {
+        if matches!(&tensor, CheckpointTensor::Typed(input) if input.is_meta()) {
+            return Err(Error::NoData.into());
+        }
         if name == "__metadata__" || entries.insert(name, tensor).is_some() {
             return Err(CheckpointError::Tensor {
                 name: name.into(),
@@ -312,14 +412,20 @@ pub fn to_bytes_typed<'a>(
         }
         write_string(&mut header, name);
         let dtype = tensor.dtype();
+        let dtype_name = dtype
+            .safetensors_name()
+            .ok_or_else(|| CheckpointError::Tensor {
+                name: name.into(),
+                issue: "dtype is unsupported by SafeTensors",
+            })?;
         let size = numel(tensor.shape())?
-            .checked_mul(dtype.bytes())
+            .checked_mul(dtype.item_size())
             .ok_or(Error::ShapeOverflow)?;
         let end = offset.checked_add(size).ok_or(Error::ShapeOverflow)?;
         write!(
             header,
             ":{{\"dtype\":\"{}\",\"shape\":{:?},\"data_offsets\":[{offset},{end}]}}",
-            dtype.name(),
+            dtype_name,
             tensor.shape()
         )
         .expect("writes to a string");

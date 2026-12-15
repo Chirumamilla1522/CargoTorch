@@ -1,28 +1,28 @@
-use crate::{numel, Error, Result, Tensor};
+use crate::{numel, CpuTensor, Error, FloatElement, Result};
 
 /// A trainable affine layer with weights shaped [out_features, in_features].
-pub struct Linear {
-    weight: Tensor,
-    bias: Option<Tensor>,
+pub struct Linear<T: FloatElement = f32> {
+    weight: CpuTensor<T>,
+    bias: Option<CpuTensor<T>>,
 }
 
-impl Linear {
+impl<T: FloatElement> Linear<T> {
     /// Initializes a layer with explicit row-major weights and an optional bias.
     pub fn new(
         in_features: usize,
         out_features: usize,
-        weights: Vec<f32>,
-        bias: Option<Vec<f32>>,
+        weights: Vec<T>,
+        bias: Option<Vec<T>>,
     ) -> Result<Self> {
-        let weight = Tensor::new(weights, &[out_features, in_features], true)?;
+        let weight = CpuTensor::new(weights, &[out_features, in_features], true)?;
         let bias = bias
-            .map(|values| Tensor::new(values, &[out_features], true))
+            .map(|values| CpuTensor::new(values, &[out_features], true))
             .transpose()?;
         Self::from_tensors(weight, bias)
     }
 
     /// Constructs a layer using tensors whose gradient settings are already configured.
-    pub fn from_tensors(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
+    pub fn from_tensors(weight: CpuTensor<T>, bias: Option<CpuTensor<T>>) -> Result<Self> {
         let &[out_features, _] = weight.shape() else {
             return Err(Error::InvalidArgument("linear expects rank-2 weights"));
         };
@@ -37,7 +37,7 @@ impl Linear {
         Ok(Self { weight, bias })
     }
 
-    pub fn forward(&self, input: &Tensor) -> Result<Tensor> {
+    pub fn forward(&self, input: &CpuTensor<T>) -> Result<CpuTensor<T>> {
         let Some((&features, leading)) = input.shape().split_last() else {
             return Err(Error::InvalidArgument(
                 "linear expects at least one dimension",
@@ -69,15 +69,15 @@ impl Linear {
         output.reshape(&shape)
     }
 
-    pub fn weight(&self) -> &Tensor {
+    pub fn weight(&self) -> &CpuTensor<T> {
         &self.weight
     }
 
-    pub fn bias(&self) -> Option<&Tensor> {
+    pub fn bias(&self) -> Option<&CpuTensor<T>> {
         self.bias.as_ref()
     }
 
-    pub fn parameters_mut(&mut self) -> impl Iterator<Item = &mut Tensor> {
+    pub fn parameters_mut(&mut self) -> impl Iterator<Item = &mut CpuTensor<T>> {
         std::iter::once(&mut self.weight).chain(self.bias.iter_mut())
     }
 }
@@ -85,16 +85,16 @@ impl Linear {
 pub use crate::tensor::spatial::{Conv2dOptions, MaxPool2dOptions};
 
 /// A 2D convolution with OIHW weights and an optional output-channel bias.
-pub struct Conv2d {
-    weight: Tensor,
-    bias: Option<Tensor>,
+pub struct Conv2d<T: FloatElement = f32> {
+    weight: CpuTensor<T>,
+    bias: Option<CpuTensor<T>>,
     options: Conv2dOptions,
 }
 
-impl Conv2d {
+impl<T: FloatElement> Conv2d<T> {
     pub fn from_tensors(
-        weight: Tensor,
-        bias: Option<Tensor>,
+        weight: CpuTensor<T>,
+        bias: Option<CpuTensor<T>>,
         options: Conv2dOptions,
     ) -> Result<Self> {
         let &[out_channels, in_group, height, width] = weight.shape() else {
@@ -120,19 +120,19 @@ impl Conv2d {
         })
     }
 
-    pub fn forward(&self, input: &Tensor) -> Result<Tensor> {
+    pub fn forward(&self, input: &CpuTensor<T>) -> Result<CpuTensor<T>> {
         input.conv2d(&self.weight, self.bias.as_ref(), self.options)
     }
 
-    pub fn weight(&self) -> &Tensor {
+    pub fn weight(&self) -> &CpuTensor<T> {
         &self.weight
     }
 
-    pub fn bias(&self) -> Option<&Tensor> {
+    pub fn bias(&self) -> Option<&CpuTensor<T>> {
         self.bias.as_ref()
     }
 
-    pub fn parameters_mut(&mut self) -> impl Iterator<Item = &mut Tensor> {
+    pub fn parameters_mut(&mut self) -> impl Iterator<Item = &mut CpuTensor<T>> {
         std::iter::once(&mut self.weight).chain(self.bias.iter_mut())
     }
 }
