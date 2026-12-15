@@ -18,14 +18,20 @@ from checkpoint1 import DispatchError, Session
 
 def assert_matches(tensor, reference, *, gradient_snapshot=False, equal_nan=False):
     state = tensor.inspect()
-    actual = torch.tensor(state.values, dtype=torch.float32).reshape(state.shape)
-    torch.testing.assert_close(actual, reference.detach(), equal_nan=equal_nan)
+    assert tensor.dtype == str(reference.dtype).removeprefix("torch.")
+    assert tensor.device == reference.device.type
+    if reference.is_meta:
+        assert state.values == ()
+    else:
+        actual = torch.tensor(state.values, dtype=reference.dtype).reshape(state.shape)
+        torch.testing.assert_close(actual, reference.detach(), equal_nan=equal_nan)
     assert state.shape == tuple(reference.shape)
     assert state.strides == reference.stride()
     assert state.offset == reference.storage_offset()
     assert state.version == (0 if gradient_snapshot else reference._version)
     assert state.requires_grad == reference.requires_grad
     assert state.is_contiguous == reference.is_contiguous()
+    assert state.is_conj == reference.is_conj()
 
 
 def assert_rust_only(trace):

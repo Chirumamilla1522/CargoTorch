@@ -164,6 +164,26 @@ impl<T: Copy + 'static> Storage<T> {
         }
     }
 
+    /// Grows the allocation before an output write, keeping existing views valid.
+    pub(super) fn grow(&self, len: usize, fill: T) -> Result<()> {
+        if len <= self.len() {
+            return Ok(());
+        }
+        let Backing::Owned { values, .. } = &self.0 else {
+            return Err(Error::InvalidArgument(
+                "cannot grow storage through a dtype projection",
+            ));
+        };
+        let mut grown = Vec::new();
+        grown
+            .try_reserve_exact(len)
+            .map_err(|_| Error::InvalidArgument("cannot allocate tensor storage"))?;
+        grown.extend_from_slice(&values.borrow());
+        grown.resize(len, fill);
+        values.replace(grown.into());
+        Ok(())
+    }
+
     pub(super) fn version(&self) -> u64 {
         match &self.0 {
             Backing::Owned { version, .. } => version.get(),

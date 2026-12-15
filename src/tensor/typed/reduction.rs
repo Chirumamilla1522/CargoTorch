@@ -63,7 +63,8 @@ impl TypedTensor {
         keepdim: bool,
         dtype: Option<DType>,
     ) -> Result<Self> {
-        self.arithmetic(Arithmetic::Sum, dims, keepdim, dtype)
+        self.arithmetic(Arithmetic::Sum, dims, keepdim, dtype)?
+            .sum_gradient(self, dims, keepdim)
     }
 
     pub fn mean(&self) -> Result<Self> {

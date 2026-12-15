@@ -388,7 +388,7 @@ impl TypedTensor {
         Ok(())
     }
 
-    fn cpu_allocation_id(&self) -> *const () {
+    pub(super) fn cpu_allocation_id(&self) -> *const () {
         with_tensor!(
             self,
             |input| input.0.storage.allocation_id(),

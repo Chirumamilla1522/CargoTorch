@@ -60,6 +60,7 @@ struct Node<T: TensorElement> {
     view: Option<View>,
     edges: Vec<Edge<T>>,
     grad: RefCell<Option<Vec<T>>>,
+    derivative: RefCell<Option<typed::GradientHistory>>,
 }
 
 struct View {
@@ -149,6 +150,7 @@ impl<T: TensorElement> CpuTensor<T> {
             view,
             edges,
             grad: RefCell::new(None),
+            derivative: RefCell::new(None),
         }))
     }
 
@@ -312,6 +314,15 @@ impl<T: TensorElement> CpuTensor<T> {
     pub fn backward_with(&self, gradient: &[T]) -> Result<()> {
         check_length(self.numel(), gradient.len())?;
         autograd::backward(&self.0, gradient)
+    }
+
+    pub fn backward_with_retention(&self, gradient: &[T], retain_graph: bool) -> Result<()> {
+        check_length(self.numel(), gradient.len())?;
+        autograd::run_backward_with_retention(
+            self.0.as_ref(),
+            Box::new(gradient.to_vec()),
+            retain_graph,
+        )
     }
 
     pub fn transpose2d(&self) -> Result<Self> {
@@ -502,6 +513,29 @@ impl<T: NumericElement> CpuTensor<T> {
         right_version: &SavedVersion,
         right_scalar: Option<f64>,
     ) -> Result<Self> {
+        self.binary_with_scale(other, op, [left_version, right_version], right_scalar, None)
+    }
+
+    fn add_scaled(&self, other: &Self, alpha: crate::ScalarValue) -> Result<Self> {
+        let versions = [self, other].map(|tensor| SavedVersion::new(&tensor.0.storage));
+        self.binary_with_scale(
+            other,
+            Binary::Add,
+            versions.each_ref(),
+            None,
+            Some(T::OpMath::from_scalar(alpha)),
+        )
+    }
+
+    fn binary_with_scale(
+        &self,
+        other: &Self,
+        op: Binary,
+        versions: [&SavedVersion; 2],
+        right_scalar: Option<f64>,
+        scale: Option<T::OpMath>,
+    ) -> Result<Self> {
+        let [left_version, right_version] = versions;
         if T::DTYPE == DType::C32 && op == Binary::Div {
             return Err(Error::InvalidArgument(
                 "CPU complex32 division is unsupported",
@@ -530,7 +564,8 @@ impl<T: NumericElement> CpuTensor<T> {
                 let right_index = broadcast_index(index, shape, &right_strides);
                 let left = left_data[left_index].to_opmath();
                 let right = right_scalar.unwrap_or_else(|| right_data[right_index].to_opmath());
-                values[layout.position(index)] = T::from_opmath(forward(left, right));
+                let scaled_right = scale.map_or(right, |scale| scale * right);
+                values[layout.position(index)] = T::from_opmath(forward(left, scaled_right));
                 if let Some(terms) = &mut left_terms {
                     terms.push((left_index, grad_left(left, right)));
                 }
@@ -546,18 +581,20 @@ impl<T: NumericElement> CpuTensor<T> {
             Binary::Div => (&[right_version], &[left_version, right_version]),
         };
         let edges = [
-            (self, left_terms, left_saved, false),
-            (other, right_terms, right_saved, op == Binary::Sub),
+            (self, left_terms, left_saved, false, None),
+            (other, right_terms, right_saved, op == Binary::Sub, scale),
         ]
         .into_iter()
-        .filter_map(|(input, terms, saved, negate)| {
+        .filter_map(|(input, terms, saved, negate, scale)| {
             terms.map(|terms| {
                 let size = input.numel();
                 Edge::new(input, move |gradient| {
                     let mut result = vec![T::OpMath::ZERO; size];
                     for (&(index, factor), &value) in terms.iter().zip(gradient) {
                         let element = match op {
-                            Binary::Add => value,
+                            Binary::Add => scale.map_or(value, |scale| {
+                                T::from_opmath(scale.conjugate() * value.to_opmath())
+                            }),
                             Binary::Sub if negate => -value,
                             Binary::Sub => value,
                             _ => T::from_opmath(factor * value.to_opmath()),

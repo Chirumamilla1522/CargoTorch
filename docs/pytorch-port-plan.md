@@ -68,20 +68,22 @@ python3 tests/checkpoint1_parity.py --report target/checkpoint1/parity.json
 
 **Exit check.** The checkpoint 1 slice and its functional, in-place, and `out=` variants pass their applicable upstream tests with fallback disabled. Tests cover mutation and error paths as well as numerical output.
 
-### Checkpoint 2 first batch
+### Checkpoint 2 parity coverage
 
-GitHub Actions compares these CPU F32 cases against PyTorch 2.9.0 with fallback disabled. The `checkpoint2` artifact contains the case results and dispatcher traces.
+GitHub Actions compares CPU and Meta cases against PyTorch 2.9.0 with fallback disabled. The `checkpoint2` artifact contains the case results and dispatcher traces.
 
 - Slice, expand, and contiguous conversion check strides, offsets, shared storage and versions, and whether a view survives release of its base handle.
-- `add_.Tensor` checks scaled broadcasting through a view under no-grad. `add.out` checks writes to a same-shape strided destination, including exact and disjoint storage aliases.
-- `copy_`, `add_.Tensor`, and `add.out` check rejection of expanded destinations and partially overlapping dense aliases. The tests compare destination values and versions after rejection.
-- Empty broadcasting, NaN propagation, and repeated first-order backward with explicit gradients cover edge cases in the current dispatcher. Repeated backward is compared with PyTorch's retained graph behavior.
+- `add.out` checks writes to strided destinations, output casting and resizing, and storage growth that preserves live views. The suite also checks resized outputs for axis sum, whole-tensor sum, and matrix multiplication.
+- `copy_`, `add_.Tensor`, and `add.out` check rejection of expanded destinations and partially overlapping dense aliases. The tests compare destination values and versions after rejection. They also cover exact and disjoint aliases.
+- Tensor and wrapped scalar promotion, signed integer overflow, empty broadcasting, NaN propagation, complex conjugate views, and CPU scalar dispatch to Meta use the native Rust kernels.
+- Tracked writes through views check gradient history before and after mutation, including casting in `copy_` and transposed sibling views. `transpose_` also checks recorded metadata changes on a non-leaf tensor.
+- Autograd tests cover saved tensor release, retained graphs, seeded backward, and second derivatives through matrix multiplication, chained views, and tracked view writes. Concurrent Python calls share an ordered connection to the Rust tensor owner.
 
 Mixed mode still materializes a contiguous, untracked CPU F32 snapshot for the supported fallback. The fallback returns independent storage, including when the input is a contiguous view with a nonzero offset. Checkpoint 1 regression tests cover that boundary.
 
-The exit check remains open. It includes destination resizing and casting, the remaining operator variants, promotion and device selection, recording gradients through writes, default graph release, higher-order gradients, thread boundaries, and complex and integer cases.
+The exit check remains open. The differential driver and existing regression fixtures cover the cases above. Running the upstream suites through the Rust Python entry point, tracked `transpose_` under no-grad, and higher-order gradients on Meta remain open.
 
-Run this batch locally after building the dispatcher as above.
+Run the dispatcher comparisons locally after building it as above.
 
 ```sh
 mkdir -p target/checkpoint2

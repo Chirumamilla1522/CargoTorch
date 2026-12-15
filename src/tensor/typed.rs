@@ -31,6 +31,17 @@ macro_rules! typed_variants {
         )+
 
         impl TypedTensor {
+            /// Creates a CPU tensor from scalars at the requested runtime dtype.
+            pub fn from_scalars(
+                values: Vec<ScalarValue>, shape: &[usize], dtype: DType, requires_grad: bool,
+            ) -> Result<Self> {
+                match dtype {
+                    $(DType::$variant => Self::new(
+                        values.into_iter().map(<$type>::from_scalar).collect(), shape, requires_grad,
+                    ),)+
+                }
+            }
+
             /// Converts to a different dtype on the current device.
             pub fn to_dtype(&self, dtype: DType) -> Result<Self> {
                 if dtype == self.dtype() {
@@ -43,7 +54,9 @@ macro_rules! typed_variants {
                         }
                     }
                 }
-                Ok(with_tensor!(self, |input| cast!(input), meta |input| Self::from(input.to_dtype(dtype))))
+                let output = with_tensor!(self, |input| cast!(input), meta |input| Self::from(input.to_dtype(dtype)));
+                let from = self.dtype();
+                Ok(output.unary_gradient(self, move |g| g.to_dtype(from)))
             }
 
             fn allocate(
@@ -73,9 +86,10 @@ macro_rules! typed_variants {
                     }),+
                 })
             }
-            fn backward_with_cpu(&self, gradient: &Self) -> Result<()> {
+            fn backward_with_cpu(&self, gradient: &Self, retain_graph: bool) -> Result<()> {
                 match (self, gradient) {
-                    $((Self::$variant(output), Self::$variant(input)) => output.backward_with(&input.data()),)+
+                    $((Self::$variant(output), Self::$variant(input)) =>
+                        output.backward_with_retention(&input.data(), retain_graph),)+
                     _ => unreachable!("gradient was converted to the output device and dtype"),
                 }
             }
@@ -166,6 +180,18 @@ macro_rules! typed_variants {
                 }
             }
 
+            fn with_cpu_history(&self, history: &Self) -> Self {
+                match (self, history) {
+                    $((Self::$variant(base), Self::$variant(history)) => {
+                        let edge = super::Edge::new(history, |gradient| gradient.to_vec());
+                        Self::$variant(CpuTensor::storage_node(
+                            base.0.storage.clone(), base.0.layout.clone(), true, None, vec![edge],
+                        ))
+                    },)+
+                    _ => unreachable!("history uses the same CPU dtype and shape as the base"),
+                }
+            }
+
             fn masked_scatter_cpu_(
                 &self, source: &Self, positions: Vec<usize>,
             ) -> Result<()> {
@@ -208,10 +234,13 @@ mod advanced_index;
 mod arithmetic;
 mod blas;
 mod compare;
+mod gradient;
 mod indexed_reduce;
 mod mask;
+mod mutation;
 mod norm;
 mod order;
+mod output;
 mod power;
 mod quantile;
 mod reduction;
@@ -219,6 +248,8 @@ mod scan;
 mod selection;
 mod unary;
 mod views;
+
+pub(super) use gradient::GradientHistory;
 
 typed_variants!(
     Bool => bool, U8 => u8, I8 => i8, I16 => i16, I32 => i32, I64 => i64,
@@ -435,11 +466,12 @@ impl TypedTensor {
     }
 
     pub fn conj(&self) -> Self {
-        with_tensor!(self, |input| Self::from(input.conj()))
+        with_tensor!(self, |input| Self::from(input.conj())).unary_gradient(self, |g| Ok(g.conj()))
     }
 
     pub fn resolve_conj(&self) -> Self {
         with_tensor!(self, |input| Self::from(input.resolve_conj()))
+            .unary_gradient(self, |g| Ok(g.clone()))
     }
 
     pub fn conj_physical(&self) -> Self {
@@ -525,6 +557,7 @@ impl TypedTensor {
 
     pub fn contiguous(&self) -> Self {
         with_tensor!(self, |input| Self::from(input.contiguous()))
+            .unary_gradient(self, |g| Ok(g.clone()))
     }
 
     pub fn clone_tensor(&self) -> Self {
@@ -548,6 +581,28 @@ impl TypedTensor {
     }
 
     pub fn backward_with(&self, gradient: &Self) -> Result<()> {
+        self.backward_with_retention(Some(gradient), true)
+    }
+
+    /// Backpropagates and optionally releases the tensors saved for the backward pass.
+    pub fn backward_with_retention(
+        &self,
+        gradient: Option<&Self>,
+        retain_graph: bool,
+    ) -> Result<()> {
+        let implicit;
+        let gradient = if let Some(gradient) = gradient {
+            gradient
+        } else {
+            check_length(1, self.numel())?;
+            if self.dtype().is_complex() {
+                return Err(Error::InvalidArgument(
+                    "complex outputs require an explicit gradient",
+                ));
+            }
+            implicit = Self::ones(self.shape(), self.dtype(), self.device(), false)?;
+            &implicit
+        };
         self.common_device(gradient, false)?;
         if self.shape() != gradient.shape()
             || self.dtype().is_complex() != gradient.dtype().is_complex()
@@ -557,14 +612,16 @@ impl TypedTensor {
             ));
         }
         if let Self::Meta(output) = self {
-            return output.backward_seeded();
+            return output.backward_with_retention(retain_graph);
         }
         let gradient = no_grad(|| gradient.to_dtype(self.dtype()))?;
-        self.backward_with_cpu(&gradient)
+        self.backward_with_cpu(&gradient, retain_graph)
     }
 
     pub fn add(&self, other: &Self) -> Result<Self> {
-        self.binary(other, Binary::Add)
+        Ok(self
+            .binary(other, Binary::Add)?
+            .add_gradient(self, other, ScalarValue::Integer(1)))
     }
 
     pub fn sub(&self, other: &Self) -> Result<Self> {
@@ -582,7 +639,7 @@ impl TypedTensor {
     /// Multiplies vectors or matrices, broadcasting leading batch dimensions.
     pub fn matmul(&self, other: &Self) -> Result<Self> {
         self.common_device(other, false)?;
-        match (self, other) {
+        let output = match (self, other) {
             (Self::Meta(_), Self::Meta(_)) => MetaTensor::matmul(self, other).map(Self::from),
             (Self::F16(left), Self::F16(right)) => left.matmul(right).map(Self::from),
             (Self::BF16(left), Self::BF16(right)) => left.matmul(right).map(Self::from),
@@ -598,7 +655,8 @@ impl TypedTensor {
             _ => Err(Error::InvalidArgument(
                 "CPU matmul requires matching supported numeric dtypes",
             )),
-        }
+        }?;
+        Ok(output.matmul_gradient(self, other))
     }
 
     fn binary(&self, other: &Self, operation: Binary) -> Result<Self> {
@@ -709,6 +767,15 @@ fn integer_binary<T: TensorElement>(
     right: &CpuTensor<T>,
     operation: Binary,
 ) -> Result<CpuTensor<T>> {
+    integer_binary_scaled(left, right, operation, 1)
+}
+
+fn integer_binary_scaled<T: TensorElement>(
+    left: &CpuTensor<T>,
+    right: &CpuTensor<T>,
+    operation: Binary,
+    alpha: i64,
+) -> Result<CpuTensor<T>> {
     let shape = broadcast_shape(left.shape(), right.shape())?;
     let count = numel(&shape)?;
     let layout = Layout::iterator_dense(shape, count, &[&left.0.layout, &right.0.layout]);
@@ -728,7 +795,10 @@ fn integer_binary<T: TensorElement>(
         for i in 0..count {
             let a = left[broadcast_index(i, shape, &left_strides)];
             let b = right[broadcast_index(i, shape, &right_strides)];
-            let result = forward(a.to_scalar().integer(), b.to_scalar().integer());
+            let result = forward(
+                a.to_scalar().integer(),
+                b.to_scalar().integer().wrapping_mul(alpha),
+            );
             values[layout.position(i)] = T::from_scalar(ScalarValue::Integer(result));
         }
     }

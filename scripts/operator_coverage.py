@@ -12,16 +12,26 @@ from torchgen.gen import parse_native_yaml
 
 TARGET_VERSION = "2.9.0"
 DISPATCHER_OPERATORS = {
+    "add.Scalar": "AddScalar",
+    "add.Scalar_out": "AddScalarOut",
     "add.Tensor": "Add",
     "add.out": "AddOut",
+    "add_.Scalar": "AddScalarInPlace",
     "add_.Tensor": "AddInPlace",
+    "conj": "Conj",
     "contiguous": "Contiguous",
     "copy_": "Copy",
     "expand": "Expand",
     "matmul": "Matmul",
+    "matmul.out": "MatmulOut",
+    "resolve_conj": "ResolveConj",
     "slice.Tensor": "Slice",
     "sum": "Sum",
+    "sum.IntList_out": "SumDimsOut",
+    "sum.dim_IntList": "SumDims",
+    "sum.out": "SumOut",
     "transpose.int": "Transpose",
+    "transpose_": "TransposeInPlace",
 }
 # A mapped row is partial until it covers the full reference schema contract.
 # Mappings describe strided CPU kernels and the available Meta shape rules.
@@ -437,7 +447,9 @@ MAPPED = {
     "abs": ("CpuTensor::abs", "Complex magnitude and backward"),
     "to.dtype": ("TypedTensor::to_dtype", "Same-device dtype conversion and default memory format"),
     "add.Tensor": ("TypedTensor::add", "Default alpha with dtype promotion"),
-    "add.out": ("Tensor::add_scaled_out", "Broadcasting into a correctly shaped, same-dtype destination with autograd recording off for tracked operands"),
+    "add.Scalar": ("TypedTensor::add_scalar", "Wrapped scalar promotion and scaled addition"),
+    "add.out": ("TypedTensor::add_scaled_out", "Broadcasting, output casting and resizing, and overlap validation"),
+    "add_.Scalar": ("TypedTensor::record_add_scalar_", "Wrapped scalar promotion, including tracked CPU writes through supported views"),
     "sub.Tensor": ("TypedTensor::sub", "Default alpha with dtype promotion"),
     "mul.Tensor": ("TypedTensor::mul", "With dtype promotion"),
     "div.Tensor": ("TypedTensor::div", "Integral inputs promote to F32 for true division"),
@@ -445,10 +457,13 @@ MAPPED = {
     "clone": ("Tensor::clone_tensor", "Default preserve memory format"),
     "_version": ("Tensor::version", "Storage-sharing version counter"),
     "requires_grad_": ("Tensor::requires_grad_", "First-order reverse-mode leaf flags"),
-    "copy_": ("Tensor::copy_", "Same dtype, with autograd recording off"),
+    "copy_": ("TypedTensor::record_copy_", "Broadcast and cast values, including tracked CPU writes through supported views"),
     "fill_.Scalar": ("CpuTensor::fill_", "Same-dtype scalar, with autograd recording off"),
     "zero_": ("Tensor::zero_", "With autograd recording off"),
-    "add_.Tensor": ("Tensor::add_scaled_", "Broadcasting and alpha, with autograd recording off"),
+    "add_.Tensor": ("TypedTensor::record_add_", "Broadcast and scale values, including tracked CPU writes through supported views"),
+    "matmul.out": ("TypedTensor::matmul_out", "Matching numeric dtype and output resizing"),
+    "sum.IntList_out": ("TypedTensor::sum_dims_out", "Axis reduction with a matching output dtype"),
+    "transpose_": ("TypedTensor::transpose_", "Metadata and shared versions for untracked tensors and recorded CPU non-leaves"),
     "sub_.Tensor": ("Tensor::sub_scaled_", "Broadcasting and alpha, with autograd recording off"),
     "mul_.Tensor": ("Tensor::mul_", "Broadcasting, with autograd recording off"),
     "div_.Tensor": ("Tensor::div_", "True division, with autograd recording off"),
@@ -568,8 +583,13 @@ def dispatcher_source(schemas):
         "pub(super) fn lookup(name: &str) -> Option<super::Kernel> {",
         "    match name {",
     ]
+    # The wheel's public dispatcher also registers generated overloads that
+    # are absent from the packaged native YAML inventory.
+    generated = {"add.Scalar_out": torch.ops.aten.add.Scalar_out._schema,
+                 "sum.out": torch.ops.aten.sum.out._schema}
     for name, variant in sorted(DISPATCHER_OPERATORS.items()):
-        lines.append(f"        // {schemas[name]}")
+        schema = schemas[name] if name in schemas else str(generated[name]).removeprefix("aten::")
+        lines.append(f"        // {schema}")
         lines.append(f'        "aten::{name}" => Some(super::Kernel::{variant}),')
     lines.extend(["        _ => None,", "    }", "}", ""])
     return "\n".join(lines)

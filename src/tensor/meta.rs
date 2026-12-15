@@ -27,6 +27,7 @@ struct MetaNode {
     grad: RefCell<Option<MetaTensor>>,
     parents: Vec<MetaTensor>,
     saved: Vec<SavedVersion>,
+    released: Cell<bool>,
     view_source: Option<MetaTensor>,
     needs_cpu_data: bool,
     backward_error: Option<&'static str>,
@@ -71,6 +72,7 @@ impl MetaTensor {
             grad: RefCell::new(None),
             parents: Vec::new(),
             saved: Vec::new(),
+            released: Cell::new(false),
             view_source: None,
             needs_cpu_data: false,
             backward_error: None,
@@ -199,6 +201,14 @@ impl MetaTensor {
 
     pub(super) fn version(&self) -> u64 {
         self.0.storage.get()
+    }
+
+    pub(super) fn shares_storage(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0.storage, &other.0.storage)
+    }
+
+    pub(super) fn resized_output(&self, layout: Layout) -> Self {
+        Self::leaf_node(layout, self.dtype(), false, self.0.storage.clone())
     }
 
     pub(super) fn saved_version(&self) -> SavedVersion {
@@ -588,6 +598,10 @@ impl MetaTensor {
     pub(super) fn backward_seeded(&self) -> Result<()> {
         run_backward(self.0.as_ref(), Box::new(false))
     }
+
+    pub(super) fn backward_with_retention(&self, retain_graph: bool) -> Result<()> {
+        super::autograd::run_backward_with_retention(self.0.as_ref(), Box::new(false), retain_graph)
+    }
 }
 
 impl BackwardNode for MetaNode {
@@ -611,6 +625,9 @@ impl BackwardNode for MetaNode {
         }
         if let Some(message) = self.backward_error {
             return Err(Error::InvalidArgument(message));
+        }
+        if self.released.get() {
+            return Err(Error::InvalidArgument(super::autograd::FREED_GRAPH));
         }
         for saved in &self.saved {
             saved.check()?;
@@ -663,6 +680,12 @@ impl BackwardNode for MetaNode {
 
     fn accumulate_gradient(&self, _total: &mut dyn Any, _contribution: Gradient) {
         // Meta gradients describe shape and dtype, so accumulation changes no metadata.
+    }
+
+    fn release_saved(&self) {
+        if !self.saved.is_empty() {
+            self.released.set(true);
+        }
     }
 }
 

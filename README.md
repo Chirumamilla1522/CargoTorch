@@ -6,7 +6,7 @@ RuTorch is a native Rust tensor and training crate with reverse-mode automatic d
 
 The [PyTorch port plan and checkpoints](docs/pytorch-port-plan.md) track the work toward a drop-in replacement.
 
-The reference is **PyTorch 2.9.0**. Its packaged ATen inventory declares 2,658 native overloads. RuTorch maps 434 of them to partial implementations. The inventory tracks overloads individually, with the supported Rust API, devices, dtypes, and limits for each mapped row.
+The reference is **PyTorch 2.9.0**. Its packaged ATen inventory declares 2,658 native overloads. RuTorch maps 439 of them to partial implementations. The inventory tracks overloads individually, with the supported Rust API, devices, dtypes, and limits for each mapped row.
 
 ```sh
 python3 -m pip install pyyaml
@@ -81,7 +81,7 @@ Run the CLI with `--help` for batch-size and diagnostic output options. In Rust,
 | `torch.tensor` | `Tensor::new` and `Tensor::scalar` |
 | `torch.promote_types`, `torch.result_type`, `torch.can_cast`, `Tensor.to` | `DType::promote`, `TypedTensor::result_type`, `DType::can_cast`, `TypedTensor::to_dtype` |
 | `torch.add`, `torch.sub`, `torch.mul`, `torch.div` | `TypedTensor::add`, `sub`, `mul`, `div` with dtype promotion and trailing-dimension broadcasting |
-| `torch.add(..., out=...)` | `Tensor::add_scaled_out` with the broadcast result shape and matching dtype |
+| `torch.add(..., out=...)` | `TypedTensor::add_scaled_out` with output resizing, category-based casting, and alias checks |
 | `torch.matmul`, `torch.vdot` | `CpuTensor::matmul` for supported real and complex tensors and `vdot` for vectors |
 | `torch.complex`, `torch.conj`, `torch.conj_physical`, `torch.resolve_conj` | `TypedTensor::complex`, `conj`, `conj_physical`, and `resolve_conj` |
 | `torch.real`, `torch.imag`, `torch.view_as_real`, `torch.view_as_complex` | Shared component and reinterpretation views via the corresponding `TypedTensor` methods |

@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -15,12 +16,13 @@ enum Pullback<T> {
     Apply(PullbackFn<T>),
     NoGradient,
     Unsupported(&'static str),
+    Released,
 }
 
 pub(super) struct Edge<T: TensorElement> {
     input: Rc<dyn BackwardNode>,
-    pullback: Pullback<T>,
-    saved_versions: Vec<SavedVersion>,
+    pullback: RefCell<Pullback<T>>,
+    saved_versions: RefCell<Vec<SavedVersion>>,
 }
 
 impl<T: TensorElement> Edge<T> {
@@ -34,8 +36,10 @@ impl<T: TensorElement> Edge<T> {
     ) -> Self {
         Self {
             input: input.0.clone(),
-            pullback: Pullback::Apply(Box::new(move |gradient| Box::new(pullback(gradient)))),
-            saved_versions: Vec::new(),
+            pullback: RefCell::new(Pullback::Apply(Box::new(move |gradient| {
+                Box::new(pullback(gradient))
+            }))),
+            saved_versions: RefCell::new(Vec::new()),
         }
     }
 
@@ -45,21 +49,21 @@ impl<T: TensorElement> Edge<T> {
     ) -> Self {
         Self {
             input: input.0.clone(),
-            pullback: Pullback::Unsupported(message),
-            saved_versions: Vec::new(),
+            pullback: RefCell::new(Pullback::Unsupported(message)),
+            saved_versions: RefCell::new(Vec::new()),
         }
     }
 
     pub(super) fn no_gradient<U: TensorElement>(input: &CpuTensor<U>) -> Self {
         Self {
             input: input.0.clone(),
-            pullback: Pullback::NoGradient,
-            saved_versions: Vec::new(),
+            pullback: RefCell::new(Pullback::NoGradient),
+            saved_versions: RefCell::new(Vec::new()),
         }
     }
 
     pub(super) fn saving(mut self, tensors: &[&CpuTensor<T>]) -> Self {
-        self.saved_versions.extend(
+        self.saved_versions.get_mut().extend(
             tensors
                 .iter()
                 .map(|tensor| SavedVersion::new(&tensor.0.storage)),
@@ -68,11 +72,12 @@ impl<T: TensorElement> Edge<T> {
     }
 
     pub(super) fn save_version(&mut self, version: SavedVersion) {
-        self.saved_versions.push(version);
+        self.saved_versions.get_mut().push(version);
     }
 
     pub(super) fn saving_versions(mut self, versions: &[&SavedVersion]) -> Self {
         self.saved_versions
+            .get_mut()
             .extend(versions.iter().map(|&version| version.clone()));
         self
     }
@@ -82,14 +87,17 @@ impl<T: TensorElement> Edge<T> {
     }
 }
 
-pub(super) trait BackwardNode {
+pub(super) trait BackwardNode: Any {
     fn id(&self) -> *const ();
     fn grad_flag(&self) -> bool;
     fn view_source(&self) -> Option<&dyn BackwardNode>;
     fn queue_parents<'a>(&'a self, pending: &mut Pending<'a>) -> Result<()>;
     fn propagate(&self, gradients: &mut Gradients);
     fn accumulate_gradient(&self, total: &mut dyn Any, contribution: Gradient);
+    fn release_saved(&self);
 }
+
+pub(super) const FREED_GRAPH: &str = "saved tensors were freed by a previous backward pass";
 
 pub(super) fn tracks_gradients(mut tensor: &dyn BackwardNode) -> bool {
     loop {
@@ -100,6 +108,14 @@ pub(super) fn tracks_gradients(mut tensor: &dyn BackwardNode) -> bool {
             return false;
         };
         tensor = source;
+    }
+}
+
+impl<T: TensorElement> Node<T> {
+    pub(super) fn saved_were_released(&self) -> bool {
+        self.edges
+            .iter()
+            .any(|edge| matches!(*edge.pullback.borrow(), Pullback::Released))
     }
 }
 
@@ -125,11 +141,12 @@ impl<T: TensorElement> BackwardNode for Node<T> {
             saved.check()?;
         }
         for edge in &self.edges {
-            for saved in &edge.saved_versions {
+            for saved in &*edge.saved_versions.borrow() {
                 saved.check()?;
             }
-            match edge.pullback {
+            match *edge.pullback.borrow() {
                 Pullback::Unsupported(message) => return Err(Error::InvalidArgument(message)),
+                Pullback::Released => return Err(Error::InvalidArgument(FREED_GRAPH)),
                 Pullback::NoGradient => {}
                 Pullback::Apply(_) => pending.push((edge.input.as_ref(), false)),
             }
@@ -152,10 +169,11 @@ impl<T: TensorElement> BackwardNode for Node<T> {
             );
         }
         for edge in &self.edges {
-            let pullback = match &edge.pullback {
+            let pullback = edge.pullback.borrow();
+            let pullback = match &*pullback {
                 Pullback::Apply(pullback) => pullback,
                 Pullback::NoGradient => continue,
-                Pullback::Unsupported(_) => {
+                Pullback::Unsupported(_) | Pullback::Released => {
                     unreachable!("backward preflight checked supported pullbacks")
                 }
             };
@@ -181,6 +199,21 @@ impl<T: TensorElement> BackwardNode for Node<T> {
             .expect("pullback matches the destination dtype");
         accumulate(total, contribution);
     }
+
+    fn release_saved(&self) {
+        let mut released = false;
+        for edge in &self.edges {
+            let mut saved = edge.saved_versions.borrow_mut();
+            if !saved.is_empty() {
+                saved.clear();
+                edge.pullback.replace(Pullback::Released);
+                released = true;
+            }
+        }
+        if released {
+            self.derivative.replace(None);
+        }
+    }
 }
 
 pub(super) fn backward<T: TensorElement>(node: &Node<T>, gradient: &[T]) -> Result<()> {
@@ -188,6 +221,14 @@ pub(super) fn backward<T: TensorElement>(node: &Node<T>, gradient: &[T]) -> Resu
 }
 
 pub(super) fn run_backward(node: &dyn BackwardNode, seed: Gradient) -> Result<()> {
+    run_backward_with_retention(node, seed, true)
+}
+
+pub(super) fn run_backward_with_retention(
+    node: &dyn BackwardNode,
+    seed: Gradient,
+    retain_graph: bool,
+) -> Result<()> {
     if !node.grad_flag() {
         return Err(Error::InvalidArgument("backward requires a tracked tensor"));
     }
@@ -205,6 +246,9 @@ pub(super) fn run_backward(node: &dyn BackwardNode, seed: Gradient) -> Result<()
     let mut gradients = HashMap::from([(node.id(), seed)]);
     for tensor in order.into_iter().rev() {
         tensor.propagate(&mut gradients);
+        if !retain_graph {
+            tensor.release_saved();
+        }
     }
     Ok(())
 }

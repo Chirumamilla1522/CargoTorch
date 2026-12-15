@@ -9,7 +9,10 @@ use super::TypedTensor;
 
 impl TypedTensor {
     pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
-        with_tensor!(self, |input| input.reshape(shape).map(Self::from))
+        Ok(
+            with_tensor!(self, |input| input.reshape(shape).map(Self::from))?
+                .reshape_gradient(self),
+        )
     }
 
     pub fn view(&self, shape: &[isize]) -> Result<Self> {
@@ -17,7 +20,10 @@ impl TypedTensor {
     }
 
     pub fn reshape_inferred(&self, shape: &[isize]) -> Result<Self> {
-        with_tensor!(self, |input| input.reshape_inferred(shape).map(Self::from))
+        Ok(
+            with_tensor!(self, |input| input.reshape_inferred(shape).map(Self::from))?
+                .reshape_gradient(self),
+        )
     }
 
     pub fn as_strided(
@@ -32,7 +38,9 @@ impl TypedTensor {
     }
 
     pub fn expand(&self, shape: &[isize]) -> Result<Self> {
-        with_tensor!(self, |input| input.expand(shape).map(Self::from))
+        let expanded = with_tensor!(self, |input| input.expand(shape).map(Self::from))?;
+        let input_shape = self.shape().to_vec();
+        Ok(expanded.unary_gradient(self, move |g| g.sum_to_size(&input_shape)))
     }
 
     pub fn permute(&self, dims: &[isize]) -> Result<Self> {
@@ -40,7 +48,8 @@ impl TypedTensor {
     }
 
     pub fn transpose(&self, first: isize, second: isize) -> Result<Self> {
-        with_tensor!(self, |input| input.transpose(first, second).map(Self::from))
+        let output = with_tensor!(self, |input| input.transpose(first, second).map(Self::from))?;
+        Ok(output.unary_gradient(self, move |g| g.transpose(first, second)))
     }
 
     /// Moves the given source axes to their destination positions simultaneously.
@@ -87,9 +96,10 @@ impl TypedTensor {
         end: Option<isize>,
         step: usize,
     ) -> Result<Self> {
-        with_tensor!(self, |input| input
+        let output = with_tensor!(self, |input| input
             .slice(dim, start, end, step)
-            .map(Self::from))
+            .map(Self::from))?;
+        output.slice_gradient(self, dim, start, end, step)
     }
 
     pub fn narrow(&self, dim: isize, start: isize, length: usize) -> Result<Self> {

@@ -1,51 +1,63 @@
 //! Single-process tensor owner for the Python dispatcher parity driver.
 
 mod registry;
+mod wire;
 
 use std::collections::HashMap;
-use std::fmt::Display;
 use std::io::{self, BufRead, Write};
-use std::str::FromStr;
 
-use rutorch::{no_grad, Error, Tensor};
+use rutorch::{no_grad, Device, ScalarValue, TypedTensor};
+use wire::{dtype, dtype_name, flag, join, list, message, optional, parse, scalar, scalar_text};
 
 enum Kernel {
     Add,
     AddInPlace,
     AddOut,
+    AddScalar,
+    AddScalarInPlace,
+    AddScalarOut,
+    Conj,
     Contiguous,
     Copy,
     Expand,
     Matmul,
+    MatmulOut,
+    ResolveConj,
     Slice,
     Sum,
+    SumDims,
+    SumDimsOut,
+    SumOut,
     Transpose,
+    TransposeInPlace,
 }
 
 enum DispatchOutput<'a> {
-    New(Tensor),
+    New(TypedTensor),
     Existing(&'a str),
+    Updated(&'a str, TypedTensor),
 }
 
 struct Session {
-    tensors: HashMap<usize, Tensor>,
+    tensors: HashMap<usize, TypedTensor>,
     next_id: usize,
 }
 
 type Reply = Result<String, String>;
 
 impl Session {
-    fn tensor(&self, id: &str) -> Result<&Tensor, String> {
+    fn tensor(&self, id: &str) -> Result<&TypedTensor, String> {
         self.tensors
             .get(&parse(id)?)
             .ok_or_else(|| "unknown tensor handle".into())
     }
 
-    fn save(&mut self, tensor: Tensor) -> Reply {
+    fn save(&mut self, tensor: TypedTensor) -> Reply {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or("too many tensor handles")?;
+        let reply = description(id, &tensor);
         self.tensors.insert(id, tensor);
-        Ok(id.to_string())
+        Ok(reply)
     }
 
     fn dispatch(&mut self, name: &str, record_grad: bool, args: &[&str]) -> Reply {
@@ -59,38 +71,56 @@ impl Session {
             no_grad(evaluate)
         }? {
             DispatchOutput::New(tensor) => self.save(tensor),
-            DispatchOutput::Existing(id) => Ok(id.to_string()),
+            DispatchOutput::Existing(id) => Ok(description(id, self.tensor(id)?)),
+            DispatchOutput::Updated(id, tensor) => {
+                let reply = description(id, &tensor);
+                self.tensors.insert(parse(id)?, tensor);
+                Ok(reply)
+            }
         }
     }
 
-    fn evaluate<'a>(&self, kernel: Kernel, args: &[&'a str]) -> Result<DispatchOutput<'a>, String> {
+    fn evaluate<'a>(
+        &mut self,
+        kernel: Kernel,
+        args: &[&'a str],
+    ) -> Result<DispatchOutput<'a>, String> {
         let result = match (kernel, args) {
-            (Kernel::Add, [left, right, scale @ ..]) => {
-                let scale = alpha(scale)?;
-                let right = self.tensor(right)?;
-                if scale == 1.0 {
-                    self.tensor(left)?.add(right)
-                } else {
-                    let scaled = right.mul(&Tensor::scalar(scale, false)).map_err(message)?;
-                    self.tensor(left)?.add(&scaled)
-                }
+            (Kernel::Add, [left, right, scale @ ..]) => self
+                .tensor(left)?
+                .add_scaled(self.tensor(right)?, alpha(scale)?),
+            (Kernel::AddScalar, [left, right, scale @ ..]) => {
+                self.tensor(left)?.add_scalar(scalar(right)?, alpha(scale)?)
             }
             (Kernel::AddInPlace, [destination, source, scale @ ..]) => {
-                self.tensor(destination)?
-                    .add_scaled_(self.tensor(source)?, alpha(scale)?)
+                let dest = self.tensor(destination)?.clone();
+                let source = self.tensor(source)?.clone();
+                dest.record_add_(&source, alpha(scale)?, self.tensors.values_mut())
+                    .map_err(message)?;
+                return Ok(DispatchOutput::Existing(destination));
+            }
+            (Kernel::AddScalarInPlace, [destination, source, scale @ ..]) => {
+                let dest = self.tensor(destination)?.clone();
+                dest.record_add_scalar_(scalar(source)?, alpha(scale)?, self.tensors.values_mut())
                     .map_err(message)?;
                 return Ok(DispatchOutput::Existing(destination));
             }
             (Kernel::AddOut, [left, right, destination, scale @ ..]) => {
-                self.tensor(left)?
-                    .add_scaled_out(
-                        self.tensor(right)?,
-                        alpha(scale)?,
-                        self.tensor(destination)?,
-                    )
-                    .map_err(message)?;
-                return Ok(DispatchOutput::Existing(destination));
+                return self.output(destination, |out| {
+                    self.tensor(left)?
+                        .add_scaled_out(self.tensor(right)?, alpha(scale)?, out)
+                        .map_err(message)
+                });
             }
+            (Kernel::AddScalarOut, [left, right, destination, scale @ ..]) => {
+                return self.output(destination, |out| {
+                    self.tensor(left)?
+                        .add_scalar_out(scalar(right)?, alpha(scale)?, out)
+                        .map_err(message)
+                });
+            }
+            (Kernel::Conj, [input]) => Ok(self.tensor(input)?.conj()),
+            (Kernel::ResolveConj, [input]) => Ok(self.tensor(input)?.resolve_conj()),
             (Kernel::Contiguous, [input]) => {
                 let tensor = self.tensor(input)?;
                 if tensor.is_contiguous() {
@@ -99,33 +129,96 @@ impl Session {
                 Ok(tensor.contiguous())
             }
             (Kernel::Copy, [destination, source]) => {
-                self.tensor(destination)?
-                    .copy_(self.tensor(source)?)
+                let dest = self.tensor(destination)?.clone();
+                let source = self.tensor(source)?.clone();
+                dest.record_copy_(&source, self.tensors.values_mut())
                     .map_err(message)?;
                 return Ok(DispatchOutput::Existing(destination));
             }
             (Kernel::Expand, [input, shape]) => self.tensor(input)?.expand(&list(shape)?),
             (Kernel::Matmul, [left, right]) => self.tensor(left)?.matmul(self.tensor(right)?),
+            (Kernel::MatmulOut, [left, right, destination]) => {
+                return self.output(destination, |out| {
+                    self.tensor(left)?
+                        .matmul_out(self.tensor(right)?, out)
+                        .map_err(message)
+                });
+            }
             (Kernel::Slice, [input, dim, start, end, step]) => self.tensor(input)?.slice(
                 parse(dim)?,
-                optional_bound(start)?,
-                optional_bound(end)?,
+                optional(start, parse)?,
+                optional(end, parse)?,
                 parse(step)?,
             ),
-            (Kernel::Sum, [input]) => Ok(self.tensor(input)?.sum()),
+            (Kernel::Sum, [input]) => self.tensor(input)?.sum(),
+            (Kernel::Sum, [input, kind]) => {
+                self.tensor(input)?
+                    .sum_dims(None, false, optional(kind, dtype)?)
+            }
+            (Kernel::SumDims, [input, dims, keepdim, kind @ ..]) => self.tensor(input)?.sum_dims(
+                Some(&list(dims)?),
+                flag(keepdim)?,
+                optional_dtype(kind)?,
+            ),
+            (Kernel::SumOut, [input, destination, kind @ ..]) => {
+                return self.output(destination, |out| {
+                    self.tensor(input)?
+                        .sum_out(optional_dtype(kind)?, out)
+                        .map_err(message)
+                });
+            }
+            (Kernel::SumDimsOut, [input, dims, keepdim, destination, kind @ ..]) => {
+                return self.output(destination, |out| {
+                    self.tensor(input)?
+                        .sum_dims_out(
+                            Some(&list(dims)?),
+                            flag(keepdim)?,
+                            optional_dtype(kind)?,
+                            out,
+                        )
+                        .map_err(message)
+                });
+            }
             (Kernel::Transpose, [input, first, second]) => {
                 self.tensor(input)?.transpose(parse(first)?, parse(second)?)
+            }
+            (Kernel::TransposeInPlace, [input, first, second]) => {
+                return self.output(input, |out| {
+                    out.transpose_(parse(first)?, parse(second)?)
+                        .map_err(message)
+                });
             }
             _ => return Err("invalid operator arguments".into()),
         };
         result.map(DispatchOutput::New).map_err(message)
     }
 
+    fn output<'a>(
+        &self,
+        id: &'a str,
+        write: impl FnOnce(&mut TypedTensor) -> Result<(), String>,
+    ) -> Result<DispatchOutput<'a>, String> {
+        let mut target = self.tensor(id)?.clone();
+        write(&mut target)?;
+        Ok(DispatchOutput::Updated(id, target))
+    }
+
     fn run(&mut self, fields: &[&str]) -> Reply {
         match fields {
-            ["new", shape, values, requires_grad] => {
-                let tensor = Tensor::new(list(values)?, &list(shape)?, flag(requires_grad)?)
-                    .map_err(message)?;
+            ["new", shape, values, requires_grad, kind, device] => {
+                let shape = list(shape)?;
+                let kind = dtype(kind)?;
+                let device = parse::<Device>(device)?;
+                let tracked = flag(requires_grad)?;
+                let tensor = if device == Device::Cpu {
+                    let values = wire::split(values)
+                        .map(scalar)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    TypedTensor::from_scalars(values, &shape, kind, tracked)
+                } else {
+                    TypedTensor::empty(&shape, kind, device, tracked)
+                }
+                .map_err(message)?;
                 self.save(tensor)
             }
             ["release", id] => {
@@ -143,92 +236,70 @@ impl Session {
             }
             ["inspect", id] => {
                 let tensor = self.tensor(id)?;
+                let values = if tensor.is_meta() {
+                    String::new()
+                } else {
+                    join(
+                        tensor
+                            .scalars()
+                            .map_err(message)?
+                            .into_iter()
+                            .map(scalar_text),
+                    )
+                };
                 Ok(format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{values}",
                     join(tensor.shape().iter()),
                     join(tensor.strides().iter()),
                     tensor.storage_offset(),
                     tensor.version(),
                     u8::from(tensor.requires_grad()),
                     u8::from(tensor.is_contiguous()),
-                    join(tensor.data().iter())
+                    u8::from(tensor.is_conj()),
                 ))
             }
-            ["backward", id] => {
-                self.tensor(id)?.backward().map_err(message)?;
+            ["backward", id, gradient, retain] => {
+                let gradient = optional(gradient, |id| self.tensor(id))?;
+                self.tensor(id)?
+                    .backward_with_retention(gradient, flag(retain)?)
+                    .map_err(message)?;
                 Ok(String::new())
             }
-            ["backward", id, gradient] => {
-                let tensor = self.tensor(id)?;
-                let gradient = self.tensor(gradient)?;
-                if gradient.shape() != tensor.shape() {
-                    return Err("gradient shape must match the output shape".into());
-                }
-                tensor.backward_with(&gradient.data()).map_err(message)?;
-                Ok(String::new())
-            }
-            ["grad", id] => {
-                let tensor = self.tensor(id)?;
-                match tensor.grad() {
-                    Some(values) => {
-                        let grad = Tensor::new(values, tensor.shape(), false).map_err(message)?;
-                        self.save(grad)
-                    }
-                    None => Ok(String::new()),
-                }
+            ["grad", id] => match self.tensor(id)?.grad() {
+                Some(grad) => self.save(grad),
+                None => Ok(String::new()),
+            },
+            ["differentiate", id, input, seed] => {
+                let seed = optional(seed, |id| self.tensor(id))?;
+                let gradient = self
+                    .tensor(id)?
+                    .gradient_with_graph(self.tensor(input)?, seed)
+                    .map_err(message)?;
+                self.save(gradient)
             }
             _ => Err("invalid command".into()),
         }
     }
 }
 
-fn alpha(fields: &[&str]) -> Result<f32, String> {
+fn description(id: impl std::fmt::Display, tensor: &TypedTensor) -> String {
+    format!("{id}\t{}\t{}", dtype_name(tensor.dtype()), tensor.device())
+}
+
+fn alpha(fields: &[&str]) -> Result<ScalarValue, String> {
     match fields {
-        [] => Ok(1.0),
-        [value] => parse(value),
+        [] => Ok(ScalarValue::Integer(1)),
+        [value] => scalar(value),
         _ => Err("invalid operator arguments".into()),
     }
 }
 
-fn optional_bound(value: &str) -> Result<Option<isize>, String> {
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        parse(value).map(Some)
+fn optional_dtype(fields: &[&str]) -> Result<Option<rutorch::DType>, String> {
+    match fields {
+        [] => Ok(None),
+        [value] => optional(value, dtype),
+        _ => Err("invalid operator arguments".into()),
     }
-}
-
-fn parse<T: FromStr>(value: &str) -> Result<T, String> {
-    value
-        .parse()
-        .map_err(|_| format!("invalid argument {value:?}"))
-}
-
-fn list<T: FromStr>(value: &str) -> Result<Vec<T>, String> {
-    if value.is_empty() {
-        Ok(Vec::new())
-    } else {
-        value.split(',').map(parse).collect()
-    }
-}
-
-fn join(values: impl Iterator<Item = impl Display>) -> String {
-    values
-        .map(|value| value.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn flag(value: &str) -> Result<bool, String> {
-    match value {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => Err("invalid gradient flag".into()),
-    }
-}
-
-fn message(error: Error) -> String {
-    error.to_string()
 }
 
 fn main() -> io::Result<()> {
