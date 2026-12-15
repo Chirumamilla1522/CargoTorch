@@ -34,7 +34,7 @@ jobs:
       - name: Install the reference wheel
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.0
-          python -m pip install PyYAML==6.0.3 numpy==1.26.4 safetensors==0.7.0
+          python -m pip install PyYAML==6.0.3 numpy==1.26.4 packaging==25.0 safetensors==0.7.0
       - name: Build the dispatcher and record the schema inventory
         run: |
           cargo "+$CARGOTORCH_CI_RUST" build --locked --example checkpoint1
@@ -47,6 +47,8 @@ jobs:
           mkdir -p target/checkpoint2
           python tests/checkpoint2_parity.py --report target/checkpoint2/parity.json
       - name: Compare existing Rust operator and training regressions with PyTorch
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.CARGOTORCH_CI_RUST }}
         run: |
           python tests/operator_fixtures.py
           python tests/pytorch_parity.py

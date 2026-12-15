@@ -104,7 +104,7 @@ impl TypedTensor {
                 .reshape(base.shape())?
         };
         let updated = base
-            .with_cpu_history(&history)
+            .with_cpu_history(&history, None)
             .unary_gradient(&history, |g| Ok(g.clone()));
         let replacements = handles
             .filter(|handle| handle.shares_storage(&base) && !handle.is_no_grad_view())

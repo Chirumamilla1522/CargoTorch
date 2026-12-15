@@ -30,7 +30,10 @@ impl TypedTensor {
             return self.add(other);
         }
         if self.common_device(other, true)? == Device::Meta {
-            return MetaTensor::binary(self, other, dtype, Binary::Add).map(Self::from);
+            return Ok(
+                Self::from(MetaTensor::binary(self, other, dtype, Binary::Add)?)
+                    .add_gradient(self, other, alpha),
+            );
         }
         macro_rules! integers {
             ($left:expr, $right:expr) => {
@@ -141,12 +144,9 @@ impl TypedTensor {
     }
 
     pub fn transpose_(&mut self, first: isize, second: isize) -> Result<()> {
-        if self.requires_grad() {
-            if !is_grad_enabled() {
-                return Err(Error::InvalidArgument(
-                    "tracked transpose_ under no_grad is unsupported",
-                ));
-            }
+        let tracked = self.requires_grad();
+        let recording = is_grad_enabled();
+        if tracked && recording {
             let base = self.mutation_base()?;
             if base.requires_grad() && base.is_leaf() {
                 return Err(Error::InvalidArgument(
@@ -154,7 +154,26 @@ impl TypedTensor {
                 ));
             }
         }
-        let updated = self.transpose(first, second)?;
+        let mut updated = self.transpose(first, second)?;
+        if tracked && !recording {
+            if self.is_meta() || self.is_leaf() {
+                return Err(Error::InvalidArgument(
+                    "tracked transpose_ under no_grad requires a CPU non-leaf",
+                ));
+            }
+            // In no-grad mode PyTorch keeps the existing backward history.
+            // Its gradient shape still belongs to the tensor before the transpose.
+            updated = if updated.shape() == self.shape() {
+                updated
+                    .with_cpu_history(self, None)
+                    .unary_gradient(self, |g| Ok(g.clone()))
+            } else {
+                updated.with_cpu_history(
+                    self,
+                    Some("backward returned an invalid gradient shape for the existing history"),
+                )
+            };
+        }
         with_tensor!(
             self,
             |input| input.0.storage.bump_version(),

@@ -77,11 +77,11 @@ GitHub Actions compares CPU and Meta cases against PyTorch 2.9.0 with fallback d
 - `copy_`, `add_.Tensor`, and `add.out` check rejection of expanded destinations and partially overlapping dense aliases. The tests compare destination values and versions after rejection. They also cover exact and disjoint aliases.
 - Tensor and wrapped scalar promotion, signed integer overflow, empty broadcasting, NaN propagation, complex conjugate views, and CPU scalar dispatch to Meta use the native Rust kernels.
 - Tracked writes through views check gradient history before and after mutation, including casting in `copy_` and transposed sibling views. `transpose_` also checks recorded metadata changes on a non-leaf tensor.
-- Autograd tests cover saved tensor release, retained graphs, seeded backward, and second derivatives through matrix multiplication, chained views, and tracked view writes. Concurrent Python calls share an ordered connection to the Rust tensor owner.
+- Autograd tests cover saved tensor release, retained graphs, seeded backward, CPU second derivatives through matrix multiplication, chained views and tracked view writes, and second-derivative metadata on Meta. Concurrent Python calls share an ordered connection to the Rust tensor owner.
 
 Mixed mode still materializes a contiguous, untracked CPU F32 snapshot for the supported fallback. The fallback returns independent storage, including when the input is a contiguous view with a nonzero offset. Checkpoint 1 regression tests cover that boundary.
 
-The exit check remains open. The differential driver and existing regression fixtures cover the cases above. Running the upstream suites through the Rust Python entry point, tracked `transpose_` under no-grad, and higher-order gradients on Meta remain open.
+The exit check remains open. The differential driver and existing regression fixtures cover the cases above. The upstream suites still need to run through a compatible Python entry point. Tracked `transpose_` under no-grad on a leaf or on Meta also remains open.
 
 Run the dispatcher comparisons locally after building it as above.
 

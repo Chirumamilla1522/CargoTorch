@@ -34,14 +34,10 @@ impl GradientEdge {
 }
 
 impl TypedTensor {
-    /// Computes a CPU vector–Jacobian product and records it as a differentiable tensor.
+    /// Computes a vector–Jacobian product and records it as a differentiable tensor.
     /// The result may be used in a subsequent gradient calculation.
     pub fn gradient_with_graph(&self, input: &Self, seed: Option<&Self>) -> Result<Self> {
-        if self.is_meta() || input.is_meta() {
-            return Err(Error::InvalidArgument(
-                "higher-order gradients require CPU tensors",
-            ));
-        }
+        self.common_device(input, false)?;
         if !self.requires_grad() || !input.requires_grad() {
             return Err(Error::InvalidArgument(
                 "higher-order gradients require tracked tensors",
@@ -68,12 +64,12 @@ impl TypedTensor {
                 implicit = Self::ones(self.shape(), self.dtype(), self.device(), false)?;
                 &implicit
             };
-            let target = cpu_id(input);
+            let target = graph_id(input);
             let mut order = Vec::new();
             let mut visited = HashSet::new();
             let mut pending = vec![(self.clone(), false)];
             while let Some((tensor, ready)) = pending.pop() {
-                let id = cpu_id(&tensor);
+                let id = graph_id(&tensor);
                 if id == target || tensor.is_leaf() {
                     continue;
                 }
@@ -85,9 +81,9 @@ impl TypedTensor {
                     pending.extend(history.iter().map(|edge| (edge.input.clone(), false)));
                 }
             }
-            let mut gradients = HashMap::from([(cpu_id(self), seed.to_dtype(self.dtype())?)]);
+            let mut gradients = HashMap::from([(graph_id(self), seed.to_dtype(self.dtype())?)]);
             for tensor in order.into_iter().rev() {
-                let Some(gradient) = gradients.remove(&cpu_id(&tensor)) else {
+                let Some(gradient) = gradients.remove(&graph_id(&tensor)) else {
                     continue;
                 };
                 for edge in tensor.gradient_history()?.iter() {
@@ -95,7 +91,7 @@ impl TypedTensor {
                         saved.check()?;
                     }
                     let value = (edge.apply)(&gradient)?.to_dtype(edge.input.dtype())?;
-                    let id = cpu_id(&edge.input);
+                    let id = graph_id(&edge.input);
                     let value = match gradients.remove(&id) {
                         Some(previous) => previous.add(&value)?,
                         None => value,
@@ -124,25 +120,23 @@ impl TypedTensor {
                         "higher-order gradients are unsupported for an operation in this graph",
                     ))
             },
-            meta | _tensor
-                | Err(Error::InvalidArgument(
-                    "higher-order gradients require CPU tensors"
-                ))
+            meta | tensor | tensor.gradient_history()
         )
     }
 
     fn record_gradient(self, edges: impl IntoIterator<Item = GradientEdge>) -> Self {
-        if !self.is_meta() && self.requires_grad() {
+        if self.requires_grad() {
             let edges: Vec<_> = edges
                 .into_iter()
                 .filter(|edge| edge.input.requires_grad())
                 .collect();
+            let edges = Rc::new(edges);
             with_tensor!(
                 &self,
                 |tensor| {
-                    tensor.0.derivative.replace(Some(Rc::new(edges)));
+                    tensor.0.derivative.replace(Some(edges));
                 },
-                meta | _tensor | ()
+                meta | tensor | tensor.record_gradient(edges)
             );
         }
         self
@@ -153,7 +147,7 @@ impl TypedTensor {
         input: &Self,
         pullback: impl Fn(&Self) -> Result<Self> + 'static,
     ) -> Self {
-        if cpu_id(&self) == cpu_id(input) {
+        if graph_id(&self) == graph_id(input) {
             return self;
         }
         self.record_gradient([GradientEdge::new(input, pullback)])
@@ -165,7 +159,7 @@ impl TypedTensor {
     }
 
     pub(super) fn add_gradient(self, left: &Self, right: &Self, alpha: ScalarValue) -> Self {
-        if !self.requires_grad() || self.is_meta() {
+        if !self.requires_grad() {
             return self;
         }
         let left_shape = left.shape().to_vec();
@@ -188,7 +182,7 @@ impl TypedTensor {
     }
 
     pub(super) fn matmul_gradient(self, left: &Self, right: &Self) -> Self {
-        if !self.requires_grad() || self.is_meta() {
+        if !self.requires_grad() {
             return self;
         }
         let left_vector = left.shape().len() == 1;
@@ -274,7 +268,7 @@ impl TypedTensor {
         dims: Option<&[isize]>,
         keepdim: bool,
     ) -> Result<Self> {
-        if !self.requires_grad() || self.is_meta() {
+        if !self.requires_grad() {
             return Ok(self);
         }
         let shape = signed_sizes(input.shape())?;
@@ -306,7 +300,7 @@ impl TypedTensor {
         end: Option<isize>,
         step: usize,
     ) -> Result<Self> {
-        if !self.requires_grad() || self.is_meta() {
+        if !self.requires_grad() {
             return Ok(self);
         }
         let (axis, first, last) = input.layout().slice_range(dim, start, end, step)?;
@@ -317,7 +311,11 @@ impl TypedTensor {
                 .map(|index| index as i64)
                 .collect();
             let count = positions.len();
-            let index = Self::new::<i64>(positions, &[count], false)?;
+            let index = if g.is_meta() {
+                Self::empty(&[count], crate::DType::I64, g.device(), false)?
+            } else {
+                Self::new::<i64>(positions, &[count], false)?
+            };
             let zeros = Self::zeros(&shape, g.dtype(), g.device(), false)?;
             let output = zeros.index_copy(axis as isize, &index, g)?;
             Ok(output.unary_gradient(g, move |back| back.slice(dim, start, end, step)))
@@ -392,8 +390,8 @@ fn accumulate_positions(
     Ok(result.unary_gradient(input, move |g| select_positions(g, &indices, length)))
 }
 
-fn cpu_id(tensor: &TypedTensor) -> *const () {
-    with_tensor!(tensor, |input| input.id(), meta | _input | std::ptr::null())
+fn graph_id(tensor: &TypedTensor) -> *const () {
+    with_tensor!(tensor, |input| input.id(), meta | input | input.graph_id())
 }
 
 fn is_column_major_matrix(tensor: &TypedTensor) -> bool {

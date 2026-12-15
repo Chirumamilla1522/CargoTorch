@@ -28,6 +28,7 @@ struct MetaNode {
     parents: Vec<MetaTensor>,
     saved: Vec<SavedVersion>,
     released: Cell<bool>,
+    derivative: RefCell<Option<super::typed::GradientHistory>>,
     view_source: Option<MetaTensor>,
     needs_cpu_data: bool,
     backward_error: Option<&'static str>,
@@ -73,6 +74,7 @@ impl MetaTensor {
             parents: Vec::new(),
             saved: Vec::new(),
             released: Cell::new(false),
+            derivative: RefCell::new(None),
             view_source: None,
             needs_cpu_data: false,
             backward_error: None,
@@ -205,6 +207,27 @@ impl MetaTensor {
 
     pub(super) fn shares_storage(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0.storage, &other.0.storage)
+    }
+
+    pub(super) fn graph_id(&self) -> *const () {
+        self.0.id()
+    }
+
+    pub(super) fn gradient_history(&self) -> Result<super::typed::GradientHistory> {
+        if self.0.released.get() {
+            return Err(Error::InvalidArgument(super::autograd::FREED_GRAPH));
+        }
+        self.0
+            .derivative
+            .borrow()
+            .clone()
+            .ok_or(Error::InvalidArgument(
+                "higher-order gradients are unsupported for an operation in this graph",
+            ))
+    }
+
+    pub(super) fn record_gradient(&self, history: super::typed::GradientHistory) {
+        self.0.derivative.replace(Some(history));
     }
 
     pub(super) fn resized_output(&self, layout: Layout) -> Self {
@@ -685,6 +708,7 @@ impl BackwardNode for MetaNode {
     fn release_saved(&self) {
         if !self.saved.is_empty() {
             self.released.set(true);
+            self.derivative.replace(None);
         }
     }
 }

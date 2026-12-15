@@ -180,10 +180,13 @@ macro_rules! typed_variants {
                 }
             }
 
-            fn with_cpu_history(&self, history: &Self) -> Self {
+            fn with_cpu_history(&self, history: &Self, error: Option<&'static str>) -> Self {
                 match (self, history) {
                     $((Self::$variant(base), Self::$variant(history)) => {
-                        let edge = super::Edge::new(history, |gradient| gradient.to_vec());
+                        let edge = match error {
+                            Some(error) => super::Edge::unsupported(history, error),
+                            None => super::Edge::new(history, |gradient| gradient.to_vec()),
+                        };
                         Self::$variant(CpuTensor::storage_node(
                             base.0.storage.clone(), base.0.layout.clone(), true, None, vec![edge],
                         ))

@@ -501,6 +501,43 @@ class CheckpointTwo(unittest.TestCase):
         (second_ref,) = torch.autograd.grad(first_ref.sum(), weights_ref)
         assert_matches(second, second_ref)
 
+    def test_meta_double_backward_propagates_shape_and_dtype(self):
+        rust = self.rust
+        x_ref = torch.empty(2, 3, device="meta", dtype=torch.float64, requires_grad=True)
+        y_ref = torch.empty(3, 4, device="meta", dtype=torch.float64, requires_grad=True)
+        x, y = map(self.tensor, (x_ref, y_ref))
+        result = rust.call("aten::sum", rust.call("aten::matmul", x, y))
+        (first_ref,) = torch.autograd.grad((x_ref @ y_ref).sum(), x_ref, create_graph=True)
+        first = result.gradient_with_graph(x)
+        assert_matches(first, first_ref)
+        second = rust.call("aten::sum", first).gradient_with_graph(y)
+        (second_ref,) = torch.autograd.grad(first_ref.sum(), y_ref)
+        assert_matches(second, second_ref)
+
+    def test_no_grad_transpose_inplace_keeps_existing_nonleaf_history(self):
+        rust = self.rust
+        for shape in ((2, 2), (2, 3)):
+            with self.subTest(shape=shape):
+                ref = torch.ones(shape, requires_grad=True)
+                leaf = self.tensor(ref)
+                base_ref = ref + ref
+                base = rust.call("aten::add.Tensor", leaf, leaf)
+                with torch.no_grad():
+                    base_ref.transpose_(0, 1)
+                rust.call("aten::transpose_", base, 0, 1, record_grad=False)
+                assert_matches(base, base_ref)
+                seed_ref = torch.arange(ref.numel(), dtype=ref.dtype).reshape(base_ref.shape)
+                seed = self.tensor(seed_ref)
+                if shape[0] == shape[1]:
+                    base_ref.backward(seed_ref)
+                    base.backward(seed)
+                    assert_matches(leaf.grad, ref.grad, gradient_snapshot=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "invalid gradient"):
+                        base_ref.backward(seed_ref)
+                    with self.assertRaisesRegex(DispatchError, "invalid gradient shape"):
+                        base.backward(seed)
+
 
 if __name__ == "__main__":
     run_checkpoint(CheckpointTwo, __doc__)
