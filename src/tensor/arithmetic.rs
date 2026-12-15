@@ -126,6 +126,17 @@ impl Arithmetic {
             Self::Fmax if a.is_nan() => b,
             Self::Fmin | Self::Fmax if b.is_nan() => a,
             Self::Minimum | Self::Maximum if a.is_nan() || b.is_nan() => M::from_f64(f64::NAN),
+            // The PyTorch Linux x86-64 wheel's scalar kernel keeps the first zero on a tie.
+            Self::Fmin | Self::Fmax
+                if cfg!(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    target_env = "gnu"
+                )) && a == M::ZERO
+                    && b == M::ZERO =>
+            {
+                a
+            }
             Self::Fmin if a == M::ZERO && b == M::ZERO => {
                 if a.negative_sign() || b.negative_sign() {
                     -M::ZERO
