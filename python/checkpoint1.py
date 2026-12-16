@@ -108,9 +108,22 @@ class Session:
         data = ",".join(map(_scalar_text, values))
         return self._tensor(self._success("new", dimensions, data, int(requires_grad), dtype, device))
 
-    def inspect(self, tensor):
+    def full(self, shape, value, *, requires_grad=False, dtype="float32", device="cpu"):
+        dimensions = ",".join(map(str, shape))
+        return self._tensor(self._success("full", dimensions, _scalar_text(value), int(requires_grad), dtype, device))
+
+    def is_leaf(self, tensor):
+        return self._success("is_leaf", self._handle(tensor)) == "1"
+
+    def set_requires_grad(self, tensor, enabled):
+        self._success("requires_grad", self._handle(tensor), int(enabled))
+
+    def is_view_of(self, view, base):
+        return self._success("is_view_of", self._handle(view), self._handle(base)) == "1"
+
+    def inspect(self, tensor, *, metadata_only=False):
         shape, strides, offset, version, tracked, contiguous, conjugate, values = (
-            self._success("inspect", self._handle(tensor)).split("\t")
+            self._success("metadata" if metadata_only else "inspect", self._handle(tensor)).split("\t")
         )
         return TensorState(
             _numbers(shape, int), _numbers(strides, int), int(offset), int(version),

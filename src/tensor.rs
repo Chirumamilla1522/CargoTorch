@@ -59,8 +59,15 @@ struct Node<T: TensorElement> {
     requires_grad: Cell<bool>,
     view: Option<View>,
     edges: Vec<Edge<T>>,
-    grad: RefCell<Option<Vec<T>>>,
+    grad: Rc<RefCell<Option<LeafGradient<T>>>>,
+    leaf_shape: Rc<autograd::LeafShape>,
+    transposed_leaf: bool,
     derivative: RefCell<Option<typed::GradientHistory>>,
+}
+
+struct LeafGradient<T> {
+    layout: layout::Layout,
+    values: Vec<T>,
 }
 
 struct View {
@@ -149,7 +156,9 @@ impl<T: TensorElement> CpuTensor<T> {
             requires_grad: Cell::new(requires_grad),
             view,
             edges,
-            grad: RefCell::new(None),
+            grad: Rc::default(),
+            leaf_shape: Rc::default(),
+            transposed_leaf: false,
             derivative: RefCell::new(None),
         }))
     }
@@ -278,7 +287,38 @@ impl<T: TensorElement> CpuTensor<T> {
 
     /// Returns the accumulated leaf gradient in row-major order.
     pub fn grad(&self) -> Option<Vec<T>> {
-        self.0.grad.borrow().clone()
+        self.0
+            .grad
+            .borrow()
+            .as_ref()
+            .map(|gradient| gradient.values.clone())
+    }
+
+    fn gradient_snapshot(&self) -> Option<Self> {
+        let gradient = self.0.grad.borrow();
+        let gradient = gradient.as_ref()?;
+        let layout = gradient.layout.clone();
+        let mut values = vec![T::ZERO; layout.len];
+        for (index, &value) in gradient.values.iter().enumerate() {
+            values[layout.position(index)] = value;
+        }
+        Some(Self::storage_node(
+            Storage::new(values.into()),
+            layout,
+            false,
+            None,
+            Vec::new(),
+        ))
+    }
+
+    fn transposed_leaf(&self, layout: layout::Layout) -> Self {
+        let mut result = Self::storage_node(self.0.storage.clone(), layout, true, None, Vec::new());
+        let node = Rc::get_mut(&mut result.0).expect("new leaf is unique");
+        node.grad = self.0.grad.clone();
+        node.leaf_shape = self.0.leaf_shape.clone();
+        node.leaf_shape.update(&node.layout.shape);
+        node.transposed_leaf = true;
+        result
     }
 
     pub(crate) fn has_grad(&self) -> bool {

@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::{Error, Result, TensorElement};
 
@@ -23,6 +23,54 @@ pub(super) struct Edge<T: TensorElement> {
     input: Rc<dyn BackwardNode>,
     pullback: RefCell<Pullback<T>>,
     saved_versions: RefCell<Vec<SavedVersion>>,
+    _leaf_shape: Option<Rc<[usize]>>,
+}
+
+/// A leaf's current layout can change while live edges retain its previous gradient shape.
+#[derive(Default)]
+pub(super) struct LeafShape {
+    current: RefCell<Option<Vec<usize>>>,
+    accumulator: RefCell<Option<Weak<[usize]>>>,
+}
+
+impl LeafShape {
+    pub(super) fn capture(&self, shape: &[usize]) -> Rc<[usize]> {
+        let mut accumulator = self.accumulator.borrow_mut();
+        if let Some(shape) = accumulator.as_ref().and_then(Weak::upgrade) {
+            return shape;
+        }
+        let shape = Rc::from(shape);
+        *accumulator = Some(Rc::downgrade(&shape));
+        shape
+    }
+
+    pub(super) fn update(&self, shape: &[usize]) {
+        self.current.replace(Some(shape.to_vec()));
+    }
+
+    pub(super) fn check(&self, shape: &[usize], stored_shape: Option<&[usize]>) -> Result<()> {
+        if self
+            .current
+            .borrow()
+            .as_deref()
+            .is_some_and(|current| current != shape)
+            || stored_shape.is_some_and(|stored| stored != shape)
+        {
+            return Err(Error::InvalidArgument(
+                "gradient size must match the leaf tensor shape",
+            ));
+        }
+        if self
+            .accumulator
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|expected| expected.as_ref() != shape)
+        {
+            return Err(Error::InvalidArgument(INVALID_GRADIENT_SHAPE));
+        }
+        Ok(())
+    }
 }
 
 impl<T: TensorElement> Edge<T> {
@@ -40,6 +88,8 @@ impl<T: TensorElement> Edge<T> {
                 Box::new(pullback(gradient))
             }))),
             saved_versions: RefCell::new(Vec::new()),
+            _leaf_shape: (crate::is_grad_enabled() && input.requires_grad() && input.is_leaf())
+                .then(|| input.0.leaf_shape.capture(input.shape())),
         }
     }
 
@@ -51,6 +101,7 @@ impl<T: TensorElement> Edge<T> {
             input: input.0.clone(),
             pullback: RefCell::new(Pullback::Unsupported(message)),
             saved_versions: RefCell::new(Vec::new()),
+            _leaf_shape: None,
         }
     }
 
@@ -59,6 +110,7 @@ impl<T: TensorElement> Edge<T> {
             input: input.0.clone(),
             pullback: RefCell::new(Pullback::NoGradient),
             saved_versions: RefCell::new(Vec::new()),
+            _leaf_shape: None,
         }
     }
 
@@ -98,6 +150,8 @@ pub(super) trait BackwardNode: Any {
 }
 
 pub(super) const FREED_GRAPH: &str = "saved tensors were freed by a previous backward pass";
+pub(super) const INVALID_GRADIENT_SHAPE: &str =
+    "backward returned an invalid gradient shape for the existing history";
 
 pub(super) fn tracks_gradients(mut tensor: &dyn BackwardNode) -> bool {
     loop {
@@ -133,6 +187,13 @@ impl<T: TensorElement> BackwardNode for Node<T> {
     }
 
     fn queue_parents<'a>(&'a self, pending: &mut Pending<'a>) -> Result<()> {
+        if self.edges.is_empty() && self.requires_grad.get() {
+            let gradient = self.grad.borrow();
+            self.leaf_shape.check(
+                &self.layout.shape,
+                gradient.as_ref().map(|grad| grad.layout.shape.as_slice()),
+            )?;
+        }
         if let Some(saved) = self
             .view
             .as_ref()
@@ -163,10 +224,15 @@ impl<T: TensorElement> BackwardNode for Node<T> {
             .expect("gradient matches the node dtype");
         if self.edges.is_empty() && self.requires_grad.get() {
             let mut stored = self.grad.borrow_mut();
-            accumulate(
-                stored.get_or_insert_with(|| vec![T::ZERO; gradient.len()]),
-                gradient,
-            );
+            let stored = stored.get_or_insert_with(|| super::LeafGradient {
+                layout: if self.transposed_leaf {
+                    self.layout.preserved_dense()
+                } else {
+                    super::layout::Layout::dense(self.layout.shape.clone(), self.layout.len)
+                },
+                values: vec![T::ZERO; gradient.len()],
+            });
+            accumulate(&mut stored.values, gradient);
         }
         for edge in &self.edges {
             let pullback = edge.pullback.borrow();

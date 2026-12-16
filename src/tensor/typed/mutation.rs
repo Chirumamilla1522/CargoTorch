@@ -66,9 +66,12 @@ impl TypedTensor {
     ) -> Result<()> {
         let base = self.mutation_base()?;
         if base.is_leaf() && base.requires_grad() {
-            return Err(Error::InvalidArgument(
-                "in-place write on a trainable leaf or its view requires no_grad",
-            ));
+            let reason = if self.same_cpu_node(&base) {
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            } else {
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            };
+            return Err(Error::InvalidArgument(reason));
         }
         let history = if self.same_cpu_node(&base) {
             result.clone()

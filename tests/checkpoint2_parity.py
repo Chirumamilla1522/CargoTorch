@@ -103,7 +103,7 @@ class CheckpointTwo(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "view of a leaf"):
             aten.add_.Tensor(view_ref, rhs_ref, alpha=-2)
-        with self.assertRaisesRegex(DispatchError, "requires no_grad|autograd recording"):
+        with self.assertRaisesRegex(DispatchError, "view of a leaf"):
             rust.call("aten::add_.Tensor", view, rhs, -2)
         assert_matches(base, ref)
         with torch.no_grad():
@@ -235,7 +235,7 @@ class CheckpointTwo(unittest.TestCase):
         bad_out = self.tensor(bad_out_ref)
         with self.assertRaisesRegex(RuntimeError, "can't be cast"):
             aten.add.out(left_ref, right_ref, out=bad_out_ref)
-        with self.assertRaisesRegex(DispatchError, "cannot cast"):
+        with self.assertRaisesRegex(DispatchError, "can't be cast"):
             rust.call("aten::add.out", left, right, bad_out)
         assert_matches(bad_out, bad_out_ref)
 
@@ -289,7 +289,7 @@ class CheckpointTwo(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "alpha must not be a floating"):
             aten.add.Scalar(i8_ref, 1, 0.5)
-        with self.assertRaisesRegex(DispatchError, "integral alpha"):
+        with self.assertRaisesRegex(DispatchError, "alpha must not be a floating"):
             rust.call("aten::add.Scalar", i8, 1, 0.5)
 
     def test_complex_conjugate_view_updates_base_and_can_materialize(self):
@@ -537,6 +537,59 @@ class CheckpointTwo(unittest.TestCase):
                         base_ref.backward(seed_ref)
                     with self.assertRaisesRegex(DispatchError, "invalid gradient shape"):
                         base.backward(seed)
+
+    def test_no_grad_transpose_tracked_leaves_on_cpu_and_meta(self):
+        rust = self.rust
+        for device in ("cpu", "meta"):
+            with self.subTest(device=device):
+                ref = torch.ones(2, 3, device=device, requires_grad=True)
+                leaf = self.tensor(ref)
+                with torch.no_grad():
+                    sibling_ref = ref[:]
+                    ref.transpose_(0, 1)
+                sibling = rust.call("aten::slice.Tensor", leaf, 0, None, None, 1, record_grad=False)
+                self.assertIs(rust.call("aten::transpose_", leaf, 0, 1, record_grad=False), leaf)
+                self.assertTrue(rust.is_leaf(leaf))
+                self.assertTrue(leaf.shares_storage(sibling))
+                assert_matches(leaf, ref)
+                assert_matches(sibling, sibling_ref)
+                ref.sum().backward()
+                rust.call("aten::sum", leaf).backward()
+                assert_matches(leaf.grad, ref.grad, gradient_snapshot=True)
+
+    def test_no_grad_transpose_preserves_old_gradients_and_edge_shapes(self):
+        rust = self.rust
+        for device in ("cpu", "meta"):
+            with self.subTest(device=device):
+                ref = torch.ones(2, 3, device=device, requires_grad=True)
+                leaf = self.tensor(ref)
+                old_ref = ref.sum()
+                old = rust.call("aten::sum", leaf)
+                with torch.no_grad():
+                    ref.transpose_(0, 1)
+                rust.call("aten::transpose_", leaf, 0, 1, record_grad=False)
+                assert_matches(leaf, ref)
+                with self.assertRaises(RuntimeError):
+                    old_ref.backward()
+                with self.assertRaisesRegex(DispatchError, "gradient size must match"):
+                    old.backward()
+                with self.assertRaisesRegex(RuntimeError, "invalid gradient"):
+                    ref.sum().backward()
+                with self.assertRaisesRegex(DispatchError, "invalid gradient shape"):
+                    rust.call("aten::sum", leaf).backward()
+
+                fresh_ref = torch.ones(2, 3, device=device, requires_grad=True)
+                fresh = self.tensor(fresh_ref)
+                fresh_ref.sum().backward()
+                rust.call("aten::sum", fresh).backward()
+                with torch.no_grad():
+                    fresh_ref.transpose_(0, 1)
+                rust.call("aten::transpose_", fresh, 0, 1, record_grad=False)
+                assert_matches(fresh.grad, fresh_ref.grad, gradient_snapshot=True)
+                with self.assertRaises(RuntimeError):
+                    fresh_ref.sum().backward()
+                with self.assertRaisesRegex(DispatchError, "gradient size must match"):
+                    rust.call("aten::sum", fresh).backward()
 
 
 if __name__ == "__main__":

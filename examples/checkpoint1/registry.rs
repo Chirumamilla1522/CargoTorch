@@ -14,20 +14,30 @@ pub(super) fn lookup(name: &str) -> Option<super::Kernel> {
         "aten::add_.Scalar" => Some(super::Kernel::AddScalarInPlace),
         // add_.Tensor(Tensor(a!) self, Tensor other, *, Scalar alpha=1) -> Tensor(a!)
         "aten::add_.Tensor" => Some(super::Kernel::AddInPlace),
+        // clone(Tensor self, *, MemoryFormat? memory_format=None) -> Tensor
+        "aten::clone" => Some(super::Kernel::Clone),
         // conj(Tensor(a) self) -> Tensor(a)
         "aten::conj" => Some(super::Kernel::Conj),
         // contiguous(Tensor(a) self, *, MemoryFormat memory_format=contiguous_format) -> Tensor(a)
         "aten::contiguous" => Some(super::Kernel::Contiguous),
         // copy_(Tensor(a!) self, Tensor src, bool non_blocking=False) -> Tensor(a!)
         "aten::copy_" => Some(super::Kernel::Copy),
+        // detach(Tensor(a) self) -> Tensor(a)
+        "aten::detach" => Some(super::Kernel::Detach),
         // expand(Tensor(a) self, SymInt[] size, *, bool implicit=False) -> Tensor(a)
         "aten::expand" => Some(super::Kernel::Expand),
         // matmul(Tensor self, Tensor other) -> Tensor
         "aten::matmul" => Some(super::Kernel::Matmul),
         // matmul.out(Tensor self, Tensor other, *, Tensor(a!) out) -> Tensor(a!)
         "aten::matmul.out" => Some(super::Kernel::MatmulOut),
+        // permute(Tensor(a) self, int[] dims) -> Tensor(a)
+        "aten::permute" => Some(super::Kernel::Permute),
+        // reshape(Tensor(a) self, SymInt[] shape) -> Tensor(a)
+        "aten::reshape" => Some(super::Kernel::Reshape),
         // resolve_conj(Tensor(a) self) -> Tensor(a)
         "aten::resolve_conj" => Some(super::Kernel::ResolveConj),
+        // select.int(Tensor(a) self, int dim, SymInt index) -> Tensor(a)
+        "aten::select.int" => Some(super::Kernel::Select),
         // slice.Tensor(Tensor(a) self, int dim=0, SymInt? start=None, SymInt? end=None, SymInt step=1) -> Tensor(a)
         "aten::slice.Tensor" => Some(super::Kernel::Slice),
         // sum(Tensor self, *, ScalarType? dtype=None) -> Tensor
@@ -38,10 +48,18 @@ pub(super) fn lookup(name: &str) -> Option<super::Kernel> {
         "aten::sum.dim_IntList" => Some(super::Kernel::SumDims),
         // sum.out(Tensor self, *, ScalarType? dtype=None, Tensor(a!) out) -> Tensor(a!)
         "aten::sum.out" => Some(super::Kernel::SumOut),
+        // to.dtype(Tensor(a) self, ScalarType dtype, bool non_blocking=False, bool copy=False, MemoryFormat? memory_format=None) -> Tensor(a)
+        "aten::to.dtype" => Some(super::Kernel::ToDType),
         // transpose.int(Tensor(a) self, int dim0, int dim1) -> Tensor(a)
         "aten::transpose.int" => Some(super::Kernel::Transpose),
         // transpose_(Tensor(a!) self, int dim0, int dim1) -> Tensor(a!)
         "aten::transpose_" => Some(super::Kernel::TransposeInPlace),
+        // unsqueeze(Tensor(a) self, int dim) -> Tensor(a)
+        "aten::unsqueeze" => Some(super::Kernel::Unsqueeze),
+        // view(Tensor(a) self, SymInt[] size) -> Tensor(a)
+        "aten::view" => Some(super::Kernel::View),
+        // zero_(Tensor(a!) self) -> Tensor(a!)
+        "aten::zero_" => Some(super::Kernel::Zero),
         _ => None,
     }
 }

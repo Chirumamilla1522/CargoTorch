@@ -24,8 +24,10 @@ struct MetaNode {
     dtype: DType,
     storage: Rc<Cell<u64>>,
     requires_grad: Cell<bool>,
-    grad: RefCell<Option<MetaTensor>>,
+    grad: Rc<RefCell<Option<MetaTensor>>>,
+    leaf_shape: Rc<super::autograd::LeafShape>,
     parents: Vec<MetaTensor>,
+    parent_leaf_shapes: Vec<Rc<[usize]>>,
     saved: Vec<SavedVersion>,
     released: Cell<bool>,
     derivative: RefCell<Option<super::typed::GradientHistory>>,
@@ -70,8 +72,10 @@ impl MetaTensor {
             dtype,
             storage,
             requires_grad: Cell::new(requires_grad),
-            grad: RefCell::new(None),
+            grad: Rc::default(),
+            leaf_shape: Rc::default(),
             parents: Vec::new(),
+            parent_leaf_shapes: Vec::new(),
             saved: Vec::new(),
             released: Cell::new(false),
             derivative: RefCell::new(None),
@@ -104,7 +108,7 @@ impl MetaTensor {
             let node = Rc::get_mut(&mut output.0).expect("new metadata node is unique");
             for parent in parents.into_iter().filter(|parent| parent.requires_grad()) {
                 match parent {
-                    TypedTensor::Meta(input) => node.parents.push(input.clone()),
+                    TypedTensor::Meta(input) => node.add_parent(input),
                     _ => node.needs_cpu_data = true,
                 }
             }
@@ -121,7 +125,7 @@ impl MetaTensor {
         let mut output = Self::leaf(layout, dtype, false);
         if is_grad_enabled() && self.requires_grad() && dtype.is_differentiable() {
             let node = Rc::get_mut(&mut output.0).expect("new metadata node is unique");
-            node.parents.push(self.clone());
+            node.add_parent(self);
             node.requires_grad.set(true);
         }
         output
@@ -133,7 +137,7 @@ impl MetaTensor {
         let node = Rc::get_mut(&mut output.0).expect("new metadata node is unique");
         node.view_source = Some(self.clone());
         if recording {
-            node.parents.push(self.clone());
+            node.add_parent(self);
         } else if !is_grad_enabled() {
             node.saved.push(self.saved_version());
         }
@@ -205,6 +209,47 @@ impl MetaTensor {
         self.0.storage.get()
     }
 
+    pub(super) fn is_view(&self) -> bool {
+        self.0.view_source.is_some()
+    }
+
+    pub(super) fn view_base_id(&self) -> Option<*const ()> {
+        let mut base = self.0.view_source.as_ref()?;
+        while let Some(source) = &base.0.view_source {
+            base = source;
+        }
+        Some(base.graph_id())
+    }
+
+    pub(super) fn mutation_base(&self) -> Result<Self> {
+        let mut base = self;
+        while let Some(source) = &base.0.view_source {
+            if !base.0.saved.is_empty() && base.0.parents.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "in-place write to a view created under no_grad",
+                ));
+            }
+            base = source;
+        }
+        Ok(base.clone())
+    }
+
+    pub(super) fn transpose_without_grad(&self, layout: Layout) -> Self {
+        let mut output = Self::leaf_node(layout, self.dtype(), true, self.0.storage.clone());
+        let node = Rc::get_mut(&mut output.0).expect("new metadata node is unique");
+        if self.is_leaf() {
+            node.grad = self.0.grad.clone();
+            node.leaf_shape = self.0.leaf_shape.clone();
+            node.leaf_shape.update(&node.layout.shape);
+        } else {
+            node.add_parent(self);
+            if node.layout.shape != self.shape() {
+                node.backward_error = Some(super::autograd::INVALID_GRADIENT_SHAPE);
+            }
+        }
+        output
+    }
+
     pub(super) fn shares_storage(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0.storage, &other.0.storage)
     }
@@ -249,6 +294,10 @@ impl MetaTensor {
 
     pub(super) fn fill_(&self) -> Result<()> {
         self.check_grad_for_write(false)?;
+        self.bump_version()
+    }
+
+    pub(super) fn bump_version(&self) -> Result<()> {
         let version = self
             .version()
             .checked_add(1)
@@ -627,6 +676,16 @@ impl MetaTensor {
     }
 }
 
+impl MetaNode {
+    fn add_parent(&mut self, parent: &MetaTensor) {
+        if parent.is_leaf() && parent.requires_grad() {
+            self.parent_leaf_shapes
+                .push(parent.0.leaf_shape.capture(parent.shape()));
+        }
+        self.parents.push(parent.clone());
+    }
+}
+
 impl BackwardNode for MetaNode {
     fn id(&self) -> *const () {
         std::ptr::from_ref(self).cast()
@@ -643,6 +702,11 @@ impl BackwardNode for MetaNode {
     }
 
     fn queue_parents<'a>(&'a self, pending: &mut Pending<'a>) -> Result<()> {
+        if self.parents.is_empty() && self.grad_flag() {
+            let gradient = self.grad.borrow();
+            self.leaf_shape
+                .check(&self.layout.shape, gradient.as_ref().map(MetaTensor::shape))?;
+        }
         if self.needs_cpu_data {
             return Err(Error::NoData);
         }

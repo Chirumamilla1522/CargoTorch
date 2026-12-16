@@ -46,7 +46,7 @@ jobs:
       - name: Install the reference wheel
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.0
-          python -m pip install PyYAML==6.0.3 numpy==1.26.4
+          python -m pip install PyYAML==6.0.3 numpy==1.26.4 expecttest==0.3.0 packaging==25.0
       - name: Build the dispatcher and record the schema inventory
         run: |
           cargo "+$CARGOTORCH_CI_RUST" build --locked --example checkpoint1
@@ -58,6 +58,8 @@ jobs:
         run: |
           mkdir -p target/checkpoint2
           python tests/checkpoint2_parity.py --report target/checkpoint2/parity.json
+      - name: Run pinned upstream Checkpoint 2 cases through Rust Python
+        run: python tests/checkpoint2_upstream.py --download --report target/checkpoint2/upstream.json
       - name: Check XOR training parity
         env:
           RUSTUP_TOOLCHAIN: ${{ env.CARGOTORCH_CI_RUST }}
@@ -73,4 +75,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: checkpoint2
-          path: target/checkpoint2/parity.json
+          path: target/checkpoint2/

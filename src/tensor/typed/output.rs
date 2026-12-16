@@ -1,8 +1,10 @@
-use crate::{is_grad_enabled, DType, Device, Error, Result, ScalarValue, TensorElement};
+use crate::{
+    enable_grad, is_grad_enabled, DType, Device, Error, Result, ScalarValue, TensorElement,
+};
 
 use super::{integer_binary_scaled, selection::validate_scalar, Binary, MetaTensor, TypedTensor};
 
-const OUT_GRAD: &str = "out= operations do not support automatic differentiation";
+const OUT_GRAD: &str = "functions with out=... arguments don't support automatic differentiation";
 
 impl TypedTensor {
     /// Logical row-major values. Meta tensors have no CPU data.
@@ -102,7 +104,8 @@ impl TypedTensor {
     }
 
     pub fn sum_out(&self, dtype: Option<DType>, output: &mut Self) -> Result<()> {
-        self.sum_dims_out(None, false, dtype, output)
+        output.check_out([self])?;
+        output.write_exact_out(&self.sum_dims(None, false, dtype)?)
     }
 
     pub fn sum_dims_out(
@@ -113,7 +116,7 @@ impl TypedTensor {
         output: &mut Self,
     ) -> Result<()> {
         output.check_out([self])?;
-        let result = self.sum_dims(dims, keepdim, dtype)?;
+        let result = self.sum_dims(dims, keepdim, dtype.or(Some(output.dtype())))?;
         output.write_exact_out(&result)
     }
 
@@ -147,38 +150,52 @@ impl TypedTensor {
         let tracked = self.requires_grad();
         let recording = is_grad_enabled();
         if tracked && recording {
-            let base = self.mutation_base()?;
+            let base = match self {
+                Self::Meta(input) => input.mutation_base()?.into(),
+                _ => self.mutation_base()?,
+            };
             if base.requires_grad() && base.is_leaf() {
                 return Err(Error::InvalidArgument(
                     "in-place transpose on a trainable leaf or its view requires no_grad",
                 ));
             }
         }
-        let mut updated = self.transpose(first, second)?;
-        if tracked && !recording {
-            if self.is_meta() || self.is_leaf() {
-                return Err(Error::InvalidArgument(
-                    "tracked transpose_ under no_grad requires a CPU non-leaf",
-                ));
-            }
-            // In no-grad mode PyTorch keeps the existing backward history.
-            // Its gradient shape still belongs to the tensor before the transpose.
-            updated = if updated.shape() == self.shape() {
-                updated
-                    .with_cpu_history(self, None)
-                    .unary_gradient(self, |g| Ok(g.clone()))
-            } else {
-                updated.with_cpu_history(
-                    self,
-                    Some("backward returned an invalid gradient shape for the existing history"),
-                )
-            };
-        }
+        let view = with_tensor!(
+            &*self,
+            |input| input.0.view.is_some(),
+            meta | input | input.is_view()
+        );
+        let mut updated = if tracked && view && !recording {
+            enable_grad(|| self.transpose(first, second))?
+        } else {
+            self.transpose(first, second)?
+        };
         with_tensor!(
             self,
             |input| input.0.storage.bump_version(),
-            meta | input | input.fill_()
+            meta | input | input.bump_version()
         )?;
+        if tracked && !view && !recording {
+            let layout = updated.layout().clone();
+            let shape_error = (updated.shape() != self.shape())
+                .then_some(super::super::autograd::INVALID_GRADIENT_SHAPE);
+            updated = match &*self {
+                Self::Meta(input) => Self::from(input.transpose_without_grad(layout)),
+                input if input.is_leaf() => with_tensor!(
+                    input,
+                    |tensor| Self::from(tensor.transposed_leaf(layout)),
+                    meta | _input | unreachable!("handled Meta above")
+                ),
+                _ => {
+                    let output = updated.with_cpu_history(self, shape_error);
+                    if shape_error.is_none() {
+                        output.unary_gradient(self, |g| Ok(g.clone()))
+                    } else {
+                        output
+                    }
+                }
+            };
+        }
         *self = updated;
         Ok(())
     }
@@ -256,9 +273,7 @@ impl TypedTensor {
 
 fn check_cast(from: DType, to: DType) -> Result<()> {
     if !from.can_cast(to) {
-        return Err(Error::InvalidArgument(
-            "cannot cast the result to the destination dtype",
-        ));
+        return Err(Error::OutputCast { from, to });
     }
     Ok(())
 }
@@ -266,13 +281,15 @@ fn check_cast(from: DType, to: DType) -> Result<()> {
 fn check_alpha(alpha: ScalarValue, dtype: DType) -> Result<()> {
     match alpha {
         ScalarValue::Bool(_) if dtype != DType::Bool => Err(Error::InvalidArgument(
-            "boolean alpha requires a boolean result",
+            "Boolean alpha only supported for Boolean results.",
         )),
-        ScalarValue::Float(_) | ScalarValue::Complex { .. } if !dtype.is_differentiable() => Err(
-            Error::InvalidArgument("integral tensors require an integral alpha"),
-        ),
+        ScalarValue::Float(_) | ScalarValue::Complex { .. } if !dtype.is_differentiable() => {
+            Err(Error::InvalidArgument(
+                "For integral input tensors, argument alpha must not be a floating point number.",
+            ))
+        }
         ScalarValue::Complex { .. } if !dtype.is_complex() => Err(Error::InvalidArgument(
-            "complex alpha requires a complex result",
+            "For non-complex input tensors, argument alpha must not be a complex number.",
         )),
         _ => validate_scalar(alpha, dtype),
     }

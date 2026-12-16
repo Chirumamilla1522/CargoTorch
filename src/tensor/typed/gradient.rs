@@ -4,7 +4,7 @@ use std::rc::Rc;
 use crate::{enable_grad, Error, Result, ScalarValue};
 
 use super::{selection::signed_sizes, TypedTensor};
-use crate::tensor::{axis::axis_mask, SavedVersion};
+use crate::tensor::{autograd::BackwardNode, axis::axis_mask, SavedVersion};
 
 type Pullback = Box<dyn Fn(&TypedTensor) -> Result<TypedTensor>>;
 pub(in crate::tensor) type GradientHistory = Rc<Vec<GradientEdge>>;
@@ -34,6 +34,24 @@ impl GradientEdge {
 }
 
 impl TypedTensor {
+    pub fn is_view_of(&self, base: &Self) -> bool {
+        if !self.shares_storage(base) {
+            return false;
+        }
+        let root = with_tensor!(
+            self,
+            |tensor| {
+                let mut root = tensor.0.view_source();
+                while let Some(parent) = root.and_then(BackwardNode::view_source) {
+                    root = Some(parent);
+                }
+                root.map(BackwardNode::id)
+            },
+            meta | tensor | tensor.view_base_id()
+        );
+        root == Some(graph_id(base))
+    }
+
     /// Computes a vector–Jacobian product and records it as a differentiable tensor.
     /// The result may be used in a subsequent gradient calculation.
     pub fn gradient_with_graph(&self, input: &Self, seed: Option<&Self>) -> Result<Self> {

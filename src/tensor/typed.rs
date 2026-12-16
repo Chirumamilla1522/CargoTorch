@@ -451,11 +451,7 @@ impl TypedTensor {
     pub fn grad(&self) -> Option<Self> {
         with_tensor!(
             self,
-            |input| input.grad().map(|values| {
-                CpuTensor::new(values, input.shape(), false)
-                    .expect("gradient has the leaf shape")
-                    .into()
-            }),
+            |input| input.gradient_snapshot().map(Self::from),
             meta | input | input.grad().map(Self::from)
         )
     }

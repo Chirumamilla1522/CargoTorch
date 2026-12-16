@@ -52,6 +52,10 @@ pub enum Error {
         left: Device,
         right: Device,
     },
+    OutputCast {
+        from: DType,
+        to: DType,
+    },
     NoData,
     InvalidArgument(&'static str),
 }
@@ -89,6 +93,12 @@ impl fmt::Display for Error {
                     "tensors are on different devices ({left} and {right})"
                 )
             }
+            Self::OutputCast { from, to } => write!(
+                formatter,
+                "result type {} can't be cast to the desired output type {}",
+                from.scalar_type_name(),
+                to.scalar_type_name(),
+            ),
             Self::NoData => formatter.write_str("cannot copy values out of a meta tensor"),
             Self::InvalidArgument(message) => formatter.write_str(message),
         }

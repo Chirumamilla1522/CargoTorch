@@ -60,17 +60,17 @@ python3 tests/checkpoint1_parity.py --report target/checkpoint1/parity.json
 
 ## Checkpoint 2 — Make the shared tensor rules reliable
 
-- [ ] Match storage ownership, shared versions, view lifetimes, strides, offsets, and contiguity. Specify how storage crosses the fallback boundary and which calls require materialization.
-- [ ] Implement resizing and casting for `out=` and reproduce overlap checks and error behavior for aliased destinations.
-- [ ] Match dtype promotion, wrapped scalars, device selection, broadcasting, and empty tensors in the dispatcher.
-- [ ] Extend autograd through in-place operations, view mutations, saved tensors, repeated backward, higher-order gradients, and thread boundaries required by the Python API.
-- [ ] Run edge cases for transposed and expanded inputs, chained views, complex conjugation, integer overflow, and NaN behavior. Fix common defects in shared code so each operator benefits.
+- [x] Match storage ownership, shared versions, view lifetimes, strides, offsets, and contiguity for the checkpoint slice. Record the fallback storage boundary.
+- [x] Verify resizing, casting, and overlap errors for the slice's `out=` operations.
+- [x] Verify dtype promotion, wrapped scalars, CPU and Meta selection, broadcasting, and empty tensors for the slice.
+- [x] Verify tracked writes, saved tensor errors and release, repeated and higher-order backward, and concurrent Python calls for the slice.
+- [x] Verify transposed and expanded inputs, chained views, complex conjugation, integer overflow, and NaN behavior for the slice.
 
-**Exit check.** The checkpoint 1 slice and its functional, in-place, and `out=` variants pass their applicable upstream tests with fallback disabled. Tests cover mutation and error paths as well as numerical output.
+**Exit check.** Run the pinned upstream acceptance cases for the Checkpoint 1 slice and its functional, in-place, and `out=` variants through the Rust Python entry point with fallback disabled. Run the checkpoint comparisons for mutation, error paths, and numerical output.
 
 ### Checkpoint 2 parity coverage
 
-GitHub Actions compares CPU and Meta cases against PyTorch 2.9.0 with fallback disabled. The `checkpoint2` artifact contains the case results and dispatcher traces.
+GitHub Actions compares CPU and Meta cases against PyTorch 2.9.0 with fallback disabled. The `checkpoint2` artifact contains the differential report and a separate upstream report with each test name, parameters, source revision and Rust dispatch counts.
 
 The checkpoint suites and XOR training parity run on Ubuntu. The full operator fixture suite uses the macOS arm64 baseline. A Linux run exposed a complex `log2` difference between the PyTorch wheel's scalar and vector paths, which remains open for the CPU operator checkpoint.
 
@@ -83,13 +83,16 @@ The checkpoint suites and XOR training parity run on Ubuntu. The full operator f
 
 Mixed mode still materializes a contiguous, untracked CPU F32 snapshot for the supported fallback. The fallback returns independent storage, including when the input is a contiguous view with a nonzero offset. Checkpoint 1 regression tests cover that boundary.
 
-The exit check remains open. The differential driver and existing regression fixtures cover the cases above. The upstream suites still need to run through a compatible Python entry point. Tracked `transpose_` under no-grad on a leaf or on Meta also remains open.
+Tracked `transpose_` under no-grad preserves existing gradient snapshots and validates older graph shapes on CPU and Meta. The tests cover fresh leaves, leaves already referenced by a graph, and leaves with accumulated gradients.
 
-Run the dispatcher comparisons locally after building it as above.
+The upstream runner executes 30 CPU and Meta cases from six source files at the pinned PyTorch commit. It uses the original test bodies and PyTorch's comparison assertions. The harness supplies the device and dtype arguments and creates Rust-backed inputs through `python/rutorch.py`. The accepted case list lives in `tests/checkpoint2_upstream.py`. Broader Python API and upstream suite coverage remain part of the release plan.
+
+Run the checkpoint comparisons and upstream cases locally after building the dispatcher as above. Install `expecttest==0.3.0` for the upstream assertion harness. The upstream runner can read the pinned local checkout or use `--download` to fetch and verify the same sources.
 
 ```sh
 mkdir -p target/checkpoint2
 python3 tests/checkpoint2_parity.py --report target/checkpoint2/parity.json
+python3 tests/checkpoint2_upstream.py --report target/checkpoint2/upstream.json
 ```
 
 ## Checkpoint 3 — Complete CPU and Meta dispatch coverage

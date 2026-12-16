@@ -16,20 +16,29 @@ enum Kernel {
     AddScalar,
     AddScalarInPlace,
     AddScalarOut,
+    Clone,
     Conj,
     Contiguous,
     Copy,
+    Detach,
     Expand,
     Matmul,
     MatmulOut,
+    Permute,
+    Reshape,
     ResolveConj,
+    Select,
     Slice,
     Sum,
     SumDims,
     SumDimsOut,
     SumOut,
+    ToDType,
     Transpose,
     TransposeInPlace,
+    Unsqueeze,
+    View,
+    Zero,
 }
 
 enum DispatchOutput<'a> {
@@ -119,6 +128,7 @@ impl Session {
                         .map_err(message)
                 });
             }
+            (Kernel::Clone, [input]) => Ok(self.tensor(input)?.clone_tensor()),
             (Kernel::Conj, [input]) => Ok(self.tensor(input)?.conj()),
             (Kernel::ResolveConj, [input]) => Ok(self.tensor(input)?.resolve_conj()),
             (Kernel::Contiguous, [input]) => {
@@ -135,6 +145,7 @@ impl Session {
                     .map_err(message)?;
                 return Ok(DispatchOutput::Existing(destination));
             }
+            (Kernel::Detach, [input]) => Ok(self.tensor(input)?.detach()),
             (Kernel::Expand, [input, shape]) => self.tensor(input)?.expand(&list(shape)?),
             (Kernel::Matmul, [left, right]) => self.tensor(left)?.matmul(self.tensor(right)?),
             (Kernel::MatmulOut, [left, right, destination]) => {
@@ -143,6 +154,11 @@ impl Session {
                         .matmul_out(self.tensor(right)?, out)
                         .map_err(message)
                 });
+            }
+            (Kernel::Permute, [input, dims]) => self.tensor(input)?.permute(&list(dims)?),
+            (Kernel::Reshape, [input, dims]) => self.tensor(input)?.reshape_inferred(&list(dims)?),
+            (Kernel::Select, [input, dim, index]) => {
+                self.tensor(input)?.select(parse(dim)?, parse(index)?)
             }
             (Kernel::Slice, [input, dim, start, end, step]) => self.tensor(input)?.slice(
                 parse(dim)?,
@@ -179,6 +195,7 @@ impl Session {
                         .map_err(message)
                 });
             }
+            (Kernel::ToDType, [input, kind]) => self.tensor(input)?.to_dtype(dtype(kind)?),
             (Kernel::Transpose, [input, first, second]) => {
                 self.tensor(input)?.transpose(parse(first)?, parse(second)?)
             }
@@ -187,6 +204,12 @@ impl Session {
                     out.transpose_(parse(first)?, parse(second)?)
                         .map_err(message)
                 });
+            }
+            (Kernel::Unsqueeze, [input, dim]) => self.tensor(input)?.unsqueeze(parse(dim)?),
+            (Kernel::View, [input, dims]) => self.tensor(input)?.view(&list(dims)?),
+            (Kernel::Zero, [input]) => {
+                self.tensor(input)?.zero_().map_err(message)?;
+                return Ok(DispatchOutput::Existing(input));
             }
             _ => return Err("invalid operator arguments".into()),
         };
@@ -221,6 +244,17 @@ impl Session {
                 .map_err(message)?;
                 self.save(tensor)
             }
+            ["full", shape, value, requires_grad, kind, device] => {
+                let tensor = TypedTensor::full(
+                    &list(shape)?,
+                    scalar(value)?,
+                    dtype(kind)?,
+                    parse(device)?,
+                    flag(requires_grad)?,
+                )
+                .map_err(message)?;
+                self.save(tensor)
+            }
             ["release", id] => {
                 self.tensors
                     .remove(&parse(id)?)
@@ -231,12 +265,16 @@ impl Session {
                 let shared = self.tensor(left)?.shares_storage(self.tensor(right)?);
                 Ok(u8::from(shared).to_string())
             }
+            ["is_view_of", view, base] => {
+                let is_view = self.tensor(view)?.is_view_of(self.tensor(base)?);
+                Ok(u8::from(is_view).to_string())
+            }
             ["dispatch", name, record_grad, args @ ..] => {
                 self.dispatch(name, flag(record_grad)?, args)
             }
-            ["inspect", id] => {
+            [command @ ("inspect" | "metadata"), id] => {
                 let tensor = self.tensor(id)?;
-                let values = if tensor.is_meta() {
+                let values = if tensor.is_meta() || *command == "metadata" {
                     String::new()
                 } else {
                     join(
@@ -257,6 +295,13 @@ impl Session {
                     u8::from(tensor.is_contiguous()),
                     u8::from(tensor.is_conj()),
                 ))
+            }
+            ["is_leaf", id] => Ok(u8::from(self.tensor(id)?.is_leaf()).to_string()),
+            ["requires_grad", id, enabled] => {
+                self.tensor(id)?
+                    .requires_grad_(flag(enabled)?)
+                    .map_err(message)?;
+                Ok(String::new())
             }
             ["backward", id, gradient, retain] => {
                 let gradient = optional(gradient, |id| self.tensor(id))?;

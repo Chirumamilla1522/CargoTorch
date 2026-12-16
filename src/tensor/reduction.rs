@@ -359,14 +359,29 @@ impl<T: NumericElement> CpuTensor<T> {
         if op.is_product() {
             return self.product(plan, source, op == Arithmetic::Product);
         }
+        let widened_sum = op == Arithmetic::Sum
+            && matches!(T::DTYPE, DType::F16 | DType::BF16 | DType::F32 | DType::C64);
         let mut output = vec![T::OpMath::ZERO; plan.len];
         let mut valid = (op == Arithmetic::NanMean).then(|| vec![0usize; plan.len]);
-        for (i, &value) in self.data().iter().enumerate() {
-            if !(op.ignores_nan() && is_nan(value)) {
-                let lane = plan.lane(i);
-                output[lane] += value.to_opmath();
-                if let Some(counts) = &mut valid {
-                    counts[lane] += 1;
+        if widened_sum {
+            let mut sums = vec![(0.0, 0.0); plan.len];
+            for (index, &value) in self.data().iter().enumerate() {
+                let (re, im) = value.to_scalar().parts_f64();
+                let total = &mut sums[plan.lane(index)];
+                total.0 += re;
+                total.1 += im;
+            }
+            for (output, (re, im)) in output.iter_mut().zip(sums) {
+                *output = T::OpMath::from_scalar(ScalarValue::Complex { re, im });
+            }
+        } else {
+            for (i, &value) in self.data().iter().enumerate() {
+                if !(op.ignores_nan() && is_nan(value)) {
+                    let lane = plan.lane(i);
+                    output[lane] += value.to_opmath();
+                    if let Some(counts) = &mut valid {
+                        counts[lane] += 1;
+                    }
                 }
             }
         }

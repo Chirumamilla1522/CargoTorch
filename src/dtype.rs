@@ -26,6 +26,24 @@ pub enum DType {
 }
 
 impl DType {
+    pub(crate) fn scalar_type_name(self) -> &'static str {
+        match self {
+            Self::Bool => "Bool",
+            Self::U8 => "Byte",
+            Self::I8 => "Char",
+            Self::I16 => "Short",
+            Self::I32 => "Int",
+            Self::I64 => "Long",
+            Self::F16 => "Half",
+            Self::BF16 => "BFloat16",
+            Self::F32 => "Float",
+            Self::F64 => "Double",
+            Self::C32 => "ComplexHalf",
+            Self::C64 => "ComplexFloat",
+            Self::C128 => "ComplexDouble",
+        }
+    }
+
     pub fn is_floating_point(self) -> bool {
         matches!(self, Self::F16 | Self::BF16 | Self::F32 | Self::F64)
     }
