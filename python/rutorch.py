@@ -4,6 +4,7 @@ Tensor values, views, writes and gradients live in the Rust dispatcher. This
 entry point covers strided CPU and Meta tensors and uses a Rust-only session.
 """
 
+from collections import namedtuple
 from contextlib import contextmanager
 from contextvars import ContextVar
 import math
@@ -12,6 +13,9 @@ import random
 import warnings
 
 from checkpoint1 import DispatchError, Session
+
+
+OrderedResult = namedtuple("OrderedResult", ("values", "indices"))
 
 
 class DType(str):
@@ -159,18 +163,30 @@ class Tensor:
     def __getitem__(self, key):
         result = self
         dimension = 0
+        indices = []
         for index in key if isinstance(key, tuple) else (key,):
             if isinstance(index, int):
                 result = result._call("select.int", dimension, index)
             elif isinstance(index, slice):
                 result = result._call("slice.Tensor", dimension, index.start, index.stop,
                                       1 if index.step is None else index.step)
+                indices.append(None)
                 dimension += 1
+            elif isinstance(index, Tensor):
+                indices.append(index)
+                dimension += index.dim() if index.dtype in ("bool", "uint8") else 1
             else:
-                raise TypeError("only integer and slice indexing is supported")
-        return result
+                raise TypeError("expected an integer, slice, or index tensor")
+        return result.index(indices) if any(index is not None for index in indices) else result
 
     def __setitem__(self, key, value):
+        if isinstance(key, Tensor):
+            if not isinstance(value, Tensor):
+                value = self._runtime.tensor(value, dtype=self.dtype, device=self.device)
+            self.index_put_((key,), value)
+            return
+        if isinstance(key, tuple) and any(isinstance(index, Tensor) for index in key):
+            raise TypeError("use index_put_ to assign with multiple tensor indices")
         target = self[key]
         if not isinstance(value, Tensor):
             value = self._runtime.tensor(value, dtype=self.dtype, device=self.device)
@@ -178,6 +194,157 @@ class Tensor:
 
     def select(self, dim, index):
         return self._call("select.int", dim, index)
+
+    def index(self, indices):
+        return self._call("index.Tensor", indices)
+
+    def index_put(self, indices, values, *, accumulate=False):
+        return self._call("index_put", indices, values, accumulate)
+
+    def index_put_(self, indices, values, *, accumulate=False):
+        return self._call("index_put_", indices, values, accumulate)
+
+    def take(self, index):
+        return self._call("take", index)
+
+    def put(self, index, source, *, accumulate=False):
+        return self._call("put", index, source, accumulate)
+
+    def put_(self, index, source, *, accumulate=False):
+        return self._call("put_", index, source, accumulate)
+
+    def gather(self, dim, index):
+        return self._call("gather", dim, index)
+
+    def take_along_dim(self, indices, dim=None):
+        return self._call("take_along_dim", indices, dim)
+
+    def index_select(self, dim, index):
+        return self._call("index_select", dim, index)
+
+    def index_add(self, dim, index, source, *, alpha=1):
+        return self._call("index_add", dim, index, source, alpha)
+
+    def index_copy(self, dim, index, source):
+        return self._call("index_copy", dim, index, source)
+
+    def index_fill(self, dim, index, value):
+        return self._call("index_fill.int_Scalar", dim, index, value)
+
+    def scatter(self, dim, index, source):
+        overload = "src" if isinstance(source, Tensor) else "value"
+        return self._call(f"scatter.{overload}", dim, index, source)
+
+    def scatter_add(self, dim, index, source):
+        return self._call("scatter_add", dim, index, source)
+
+    def scatter_reduce(self, dim, index, source, reduce, *, include_self=True):
+        return self._call("scatter_reduce.two", dim, index, source, reduce, include_self)
+
+    def scatter_reduce_(self, dim, index, source, reduce, *, include_self=True):
+        return self._call("scatter_reduce_.two", dim, index, source, reduce, include_self)
+
+    def index_reduce(self, dim, index, source, reduce, *, include_self=True):
+        return self._call("index_reduce", dim, index, source, reduce, include_self)
+
+    def masked_fill(self, mask, value):
+        overload = "Tensor" if isinstance(value, Tensor) else "Scalar"
+        return self._call(f"masked_fill.{overload}", mask, value)
+
+    def masked_fill_(self, mask, value):
+        return self._call("masked_fill_.Scalar", mask, value)
+
+    def masked_select(self, mask):
+        return self._call("masked_select", mask)
+
+    def masked_scatter(self, mask, source):
+        return self._call("masked_scatter", mask, source)
+
+    def masked_scatter_(self, mask, source):
+        return self._call("masked_scatter_", mask, source)
+
+    def nonzero(self, *, as_tuple=False):
+        return self._call("where" if as_tuple else "nonzero")
+
+    def nonzero_static(self, *, size, fill_value=-1):
+        return self._call("nonzero_static", size, fill_value)
+
+    def sort(self, dim=-1, descending=False, *, stable=None):
+        result = (self._call("sort", dim, descending) if stable is None
+                  else self._call("sort.stable", dim, descending, stable))
+        return OrderedResult(*result)
+
+    def argsort(self, dim=-1, descending=False, *, stable=None):
+        if stable is None:
+            return self._call("argsort", dim, descending)
+        return self._call("argsort.stable", dim, descending, stable)
+
+    def topk(self, k, dim=-1, largest=True, sorted=True):
+        return OrderedResult(*self._call("topk", k, dim, largest, sorted))
+
+    def kthvalue(self, k, dim=-1, keepdim=False):
+        return OrderedResult(*self._call("kthvalue", k, dim, keepdim))
+
+    def median(self, dim=None, keepdim=False):
+        if dim is None:
+            return self._call("median")
+        return OrderedResult(*self._call("median.dim", dim, keepdim))
+
+    def nanmedian(self, dim=None, keepdim=False):
+        if dim is None:
+            return self._call("nanmedian")
+        return OrderedResult(*self._call("nanmedian.dim", dim, keepdim))
+
+    def cummax(self, dim):
+        return OrderedResult(*self._call("cummax", dim))
+
+    def cummin(self, dim):
+        return OrderedResult(*self._call("cummin", dim))
+
+    def cumsum(self, dim, *, dtype=None):
+        return self._call("cumsum", dim, dtype)
+
+    def cumprod(self, dim, *, dtype=None):
+        return self._call("cumprod", dim, dtype)
+
+    def logcumsumexp(self, dim):
+        return self._call("logcumsumexp", dim)
+
+    def as_strided(self, size, stride, storage_offset=None):
+        return self._call("as_strided", size, stride, storage_offset)
+
+    def narrow(self, dim, start, length):
+        return self._call("narrow", dim, start, length)
+
+    def flatten(self, start_dim=0, end_dim=-1):
+        return self._call("flatten.using_ints", start_dim, end_dim)
+
+    def diagonal(self, offset=0, dim1=0, dim2=1):
+        return self._call("diagonal", offset, dim1, dim2)
+
+    def unfold(self, dimension, size, step):
+        return self._call("unfold", dimension, size, step)
+
+    def squeeze(self, dim=None):
+        if dim is None:
+            return self._call("squeeze")
+        if isinstance(dim, int):
+            return self._call("squeeze.dim", dim)
+        return self._call("squeeze.dims", dim)
+
+    def split(self, split_size_or_sections, dim=0):
+        overload = "split.Tensor" if isinstance(split_size_or_sections, int) else "split_with_sizes"
+        return self._call(overload, split_size_or_sections, dim)
+
+    def chunk(self, chunks, dim=0):
+        return self._call("chunk", chunks, dim)
+
+    def tensor_split(self, indices_or_sections, dim=0):
+        overload = "sections" if isinstance(indices_or_sections, int) else "indices"
+        return self._call(f"tensor_split.{overload}", indices_or_sections, dim)
+
+    def unbind(self, dim=0):
+        return self._call("unbind.int", dim)
 
     def reshape(self, *shape):
         return self._call("reshape", _shape(shape))
@@ -214,10 +381,7 @@ class Tensor:
         return self._call("permute", _shape(dims))
 
     def movedim(self, source, destination):
-        rank = self.dim()
-        axes = list(range(rank))
-        axes.insert(destination % rank, axes.pop(source % rank))
-        return self.permute(axes)
+        return self._call("movedim.intlist", _dimensions(source), _dimensions(destination))
 
     def unsqueeze(self, dim):
         return self._call("unsqueeze", dim)
@@ -356,13 +520,15 @@ class Runtime:
             self._record_grad.reset(token)
 
     def call(self, name, *args):
-        inputs = [arg._handle if isinstance(arg, Tensor) else arg for arg in args]
+        inputs = [_wire_argument(arg) for arg in args]
         try:
             result = self.session.call("aten::" + name, *inputs, record_grad=self._record_grad.get())
         except DispatchError as error:
             if name in ("transpose.int", "transpose_", "select.int") and str(error) == "dimension index is out of range":
                 raise IndexError("Dimension out of range") from error
             raise
+        if isinstance(result, tuple):
+            return tuple(Tensor(self, handle) for handle in result)
         for arg in args:
             if isinstance(arg, Tensor) and arg._handle is result:
                 return arg
@@ -437,6 +603,20 @@ class Runtime:
 
     swapaxes = swapdims = transpose
 
+    def where(self, condition, *choices):
+        if not choices:
+            return self.call("where", condition)
+        left, right = choices
+        overload = ("self" if isinstance(right, Tensor) else "ScalarOther") if isinstance(left, Tensor) else (
+            "ScalarSelf" if isinstance(right, Tensor) else "Scalar")
+        return self.call(f"where.{overload}", condition, left, right)
+
+    def cat(self, tensors, dim=0):
+        return self.call("cat", tensors, dim)
+
+    def stack(self, tensors, dim=0):
+        return self.call("stack", tensors, dim)
+
     def _out(self, name, args, out):
         previous = out.shape
         result = self.call(name, *args)
@@ -478,6 +658,14 @@ class Runtime:
 
 def _dimensions(dim):
     return (dim,) if isinstance(dim, int) else (() if dim is None else dim)
+
+
+def _wire_argument(arg):
+    if isinstance(arg, Tensor):
+        return arg._handle
+    if isinstance(arg, (tuple, list)):
+        return [item._handle if isinstance(item, Tensor) else item for item in arg]
+    return arg
 
 
 class _Autograd:

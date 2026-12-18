@@ -170,6 +170,13 @@ class Session:
             self.trace.append({**entry, "implementation": "rust", "status": "error"})
             raise
         if status == "ok":
+            if handle.startswith("many\t"):
+                descriptions = handle.split("\t", 1)[1]
+                outputs = tuple(self._tensor(item) for item in descriptions.split(";")) if descriptions else ()
+                self.trace.append({**entry, "implementation": "rust", "status": "passed",
+                                   "outputs": [{"device": value.device, "dtype": value.dtype}
+                                               for value in outputs]})
+                return outputs
             output = self._tensor(handle)
             self.trace.append({**entry, "device": output.device, "dtype": output.dtype,
                                "implementation": "rust", "status": "passed"})
@@ -195,7 +202,7 @@ class Session:
         if isinstance(arg, Tensor):
             return self._handle(arg)
         if isinstance(arg, (tuple, list)):
-            return ",".join(map(str, arg))
+            return ",".join("-" if item is None else self._dispatch_arg(item) for item in arg)
         return "" if arg is None else _scalar_text(arg)
 
     def _fallback(self, operator, args):

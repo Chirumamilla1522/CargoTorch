@@ -64,6 +64,10 @@ jobs:
         run: |
           mkdir -p target/checkpoint3/batch1
           python tests/checkpoint3_batch1.py --report target/checkpoint3/batch1/parity.json
+      - name: Check Checkpoint 3 batch 2 on CPU and Meta
+        run: |
+          mkdir -p target/checkpoint3/batch2
+          python tests/checkpoint3_batch2.py --report target/checkpoint3/batch2/parity.json
       - name: Check XOR training parity
         env:
           RUSTUP_TOOLCHAIN: ${{ env.CARGOTORCH_CI_RUST }}
@@ -86,3 +90,9 @@ jobs:
         with:
           name: checkpoint3-batch1
           path: target/checkpoint3/batch1/parity.json
+      - name: Upload the Checkpoint 3 batch 2 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint3-batch2
+          path: target/checkpoint3/batch2/parity.json

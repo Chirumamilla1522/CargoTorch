@@ -1,5 +1,6 @@
 //! Single-process tensor owner for the Python dispatcher parity driver.
 
+mod batch2;
 mod registry;
 mod wire;
 
@@ -64,12 +65,14 @@ enum Kernel {
     Reduce(Reduce),
     AxisReduce(AxisReduce),
     TruthReduce(TruthReduce),
+    Batch2(batch2::Kernel),
 }
 
 enum DispatchOutput<'a> {
     New(TypedTensor),
     Existing(&'a str),
     Updated(&'a str, TypedTensor),
+    Many(Vec<TypedTensor>),
 }
 
 struct Session {
@@ -110,6 +113,16 @@ impl Session {
                 let reply = description(id, &tensor);
                 self.tensors.insert(parse(id)?, tensor);
                 Ok(reply)
+            }
+            DispatchOutput::Many(tensors) => {
+                self.next_id
+                    .checked_add(tensors.len())
+                    .ok_or("too many tensor handles")?;
+                let descriptions = tensors
+                    .into_iter()
+                    .map(|tensor| self.save(tensor))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("many\t{}", descriptions.join(";")))
             }
         }
     }
@@ -307,6 +320,7 @@ impl Session {
             (Kernel::TruthReduce(apply), [input, dims, keepdim]) => {
                 apply(self.tensor(input)?, Some(&list(dims)?), flag(keepdim)?)
             }
+            (Kernel::Batch2(kernel), args) => return batch2::evaluate(self, kernel, args),
             _ => return Err("invalid operator arguments".into()),
         };
         result.map(DispatchOutput::New).map_err(message)

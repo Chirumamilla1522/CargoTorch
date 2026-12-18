@@ -125,6 +125,22 @@ mkdir -p target/checkpoint3/batch1
 python3 tests/checkpoint3_batch1.py --report target/checkpoint3/batch1/parity.json
 ```
 
+### Batch 2 CPU and Meta evidence
+
+Batch 2 adds 61 ATen overloads to the generated dispatcher, bringing it to 149. The suite requires a successful Rust-only dispatch for every new overload.
+
+- Indexing and indexed writes cover broadcasted integer indices, boolean masks on CPU, repeated indices with accumulation, and bounds errors. Gather and flattened selection compare gradients for repeated indices.
+- Masking and scatter cover scalar and tensor branches, masked fills and copies, and indexed reductions with and without the destination value. Meta cases validate output metadata and reject data-dependent shapes such as `nonzero`. Fixed-size `nonzero_static` runs on both devices.
+- Ordering covers stable tie order, value and index pairs, selection, medians, and cumulative operations. Selected stable cases require the same index order as PyTorch.
+- Shape tests cover shared storage and versions, overlapping view reads and their gradients, rejected overlapping writes, explicit flattening copies, and empty lists from operations such as `unbind`.
+
+The checkpoint exercises the registered overloads on the tested CPU and Meta combinations. In-place indexed and mask writes in this batch cover untracked calls and writes with recording disabled where the kernel supports them. GitHub Actions publishes the results and dispatcher traces as `checkpoint3-batch2`.
+
+```sh
+mkdir -p target/checkpoint3/batch2
+python3 tests/checkpoint3_batch2.py --report target/checkpoint3/batch2/parity.json
+```
+
 ## Checkpoint 4 — Bring up accelerator backends
 
 - [ ] Establish allocation, transfers, stream and event ordering, synchronization, and device error handling for each accelerator in the release matrix.
