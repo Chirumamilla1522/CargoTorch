@@ -60,6 +60,10 @@ jobs:
           python tests/checkpoint2_parity.py --report target/checkpoint2/parity.json
       - name: Run pinned upstream Checkpoint 2 cases through Rust Python
         run: python tests/checkpoint2_upstream.py --download --report target/checkpoint2/upstream.json
+      - name: Check Checkpoint 3 batch 1 on CPU and Meta
+        run: |
+          mkdir -p target/checkpoint3/batch1
+          python tests/checkpoint3_batch1.py --report target/checkpoint3/batch1/parity.json
       - name: Check XOR training parity
         env:
           RUSTUP_TOOLCHAIN: ${{ env.CARGOTORCH_CI_RUST }}
@@ -76,3 +80,9 @@ jobs:
         with:
           name: checkpoint2
           path: target/checkpoint2/
+      - name: Upload the Checkpoint 3 batch 1 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint3-batch1
+          path: target/checkpoint3/batch1/parity.json

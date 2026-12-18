@@ -42,6 +42,35 @@ DISPATCHER_OPERATORS = {
     "view": "View",
     "zero_": "Zero",
 }
+CHECKPOINT3_BATCH1_OPERATORS = {
+    "empty_strided": "EmptyStrided",
+    "full": "Full",
+    "full_like": "FullLike",
+    "sub.Tensor": "Sub",
+    "sub.Scalar": "SubScalar",
+    "to.device": "ToDevice",
+    "prod": "Prod",
+    "prod.dim_int": "ProdDim",
+    **{name: f"Factory({fill})" for name, fill in
+       {"empty.memory_format": 0, "zeros": 0, "ones": 1}.items()},
+    **{name: f"Like({fill})" for name, fill in
+       {"empty_like": 0, "zeros_like": 0, "ones_like": 1}.items()},
+    **{name: f"Unary(TypedTensor::{name})" for name in
+       ("exp", "log", "sqrt", "square", "sigmoid", "tanh", "isnan", "isinf",
+        "isfinite", "signbit", "logical_not", "all", "any", "min", "max")},
+    **{name: f"Binary(TypedTensor::{method})" for name, method in
+       {"mul.Tensor": "mul", "div.Tensor": "div", "minimum": "minimum", "maximum": "maximum",
+        "logical_and": "logical_and", "logical_or": "logical_or", "logical_xor": "logical_xor"}.items()},
+    **{name: f"Scalar(TypedTensor::{method})" for name, method in
+       {"mul.Scalar": "mul_scalar", "div.Scalar": "div_scalar"}.items()},
+    **{f"{op}.Tensor": f"Binary(TypedTensor::{op})" for op in ("eq", "ne", "lt", "le", "gt", "ge")},
+    **{f"{op}.Scalar": f"Scalar(TypedTensor::{op}_scalar)" for op in ("eq", "ne", "lt", "le", "gt", "ge")},
+    **{name: f"Reduce(TypedTensor::{method})" for name, method in
+       {"mean.dim": "mean_dims", "nansum": "nansum", "nanmean": "nanmean"}.items()},
+    **{name: f"AxisReduce(TypedTensor::{name})" for name in ("amin", "amax", "logsumexp")},
+    **{f"{name}.dims": f"TruthReduce(TypedTensor::{name}_dims)" for name in ("all", "any")},
+    "mean": "Mean",
+}
 # A mapped row is partial until it covers the full reference schema contract.
 # Mappings describe strided CPU kernels and the available Meta shape rules.
 VIEWS = {
@@ -432,6 +461,8 @@ MAPPED = {
     "zeros": ("TypedTensor::zeros", "Explicit dtype and device"),
     "ones": ("TypedTensor::ones", "Explicit dtype and device"),
     "full": ("TypedTensor::full", "Explicit dtype and device"),
+    **{name: ("TypedTensor::full_like", "Independent storage preserving dense stride order")
+       for name in ("empty_like", "zeros_like", "ones_like", "full_like")},
     "to.device": ("TypedTensor::to_device_dtype", "Default memory format and CPU-to-Meta transfer"),
     "promote_types": ("DType::promote", "Common dtype without rank precedence"),
     "can_cast": ("DType::can_cast", "Scalar-category casting rule"),
@@ -459,9 +490,12 @@ MAPPED = {
     "add.Scalar": ("TypedTensor::add_scalar", "Wrapped scalar promotion and scaled addition"),
     "add.out": ("TypedTensor::add_scaled_out", "Broadcasting, output casting and resizing, and overlap validation"),
     "add_.Scalar": ("TypedTensor::record_add_scalar_", "Wrapped scalar promotion, including tracked CPU writes through supported views"),
-    "sub.Tensor": ("TypedTensor::sub", "Default alpha with dtype promotion"),
+    "sub.Tensor": ("TypedTensor::sub_scaled", "Alpha scaling with dtype promotion"),
+    "sub.Scalar": ("TypedTensor::sub_scalar", "Wrapped scalar promotion and alpha scaling"),
     "mul.Tensor": ("TypedTensor::mul", "With dtype promotion"),
+    "mul.Scalar": ("TypedTensor::mul_scalar", "Wrapped scalar promotion"),
     "div.Tensor": ("TypedTensor::div", "Integral inputs promote to F32 for true division"),
+    "div.Scalar": ("TypedTensor::div_scalar", "Wrapped scalar true division"),
     "detach": ("Tensor::detach", "Shares storage and version counter"),
     "clone": ("Tensor::clone_tensor", "Default preserve memory format"),
     "_version": ("Tensor::version", "Storage-sharing version counter"),
@@ -512,6 +546,7 @@ MAPPED = {
 
 ALL_DTYPES = {
     "empty.memory_format", "empty_strided", "zeros", "ones", "full", "to.device",
+    "empty_like", "zeros_like", "ones_like", "full_like", "mul.Scalar",
     "promote_types", "can_cast", "result_type.Tensor", "result_type.Scalar", "result_type.Scalar_Tensor", "is_floating_point", "to.dtype",
     "is_complex", "is_conj", "conj", "resolve_conj", "conj_physical", "conj_physical_", "real",
     "add.Tensor", "sub.Tensor", "mul.Tensor", "detach", "clone", "_version",
@@ -524,6 +559,7 @@ ALL_DTYPES = {
 )
 META = {
     "empty.memory_format", "empty_strided", "zeros", "ones", "full", "to.device", "to.dtype",
+    "empty_like", "zeros_like", "ones_like", "full_like", "sub.Scalar", "mul.Scalar", "div.Scalar",
     "is_conj", "conj", "resolve_conj", "conj_physical", "complex", "real", "imag",
     "view_as_real", "view_as_complex", "add.Tensor", "sub.Tensor", "mul.Tensor", "div.Tensor",
     "sum", "matmul", "detach", "clone", "fill_.Scalar", "zero_", "_version", "requires_grad_",
@@ -533,7 +569,7 @@ META = {
     PREDICATES.keys() - {"equal", "allclose", "item", "is_nonzero"}
 ) | {"result_type.Scalar", "result_type.Scalar_Tensor"} | ARITHMETIC.keys() | POWERS.keys() | ROOTS.keys() | TRANSCENDENTAL.keys() | MATRIX_PRODUCTS.keys() | AFFINE_PRODUCTS.keys()
 ALL_EXCEPT_C32 = {
-    "div.Tensor", "sum", "sum.dim_IntList", "sum_to_size", "prod", "prod.dim_int", "logsumexp",
+    "div.Tensor", "div.Scalar", "sum", "sum.dim_IntList", "sum_to_size", "prod", "prod.dim_int", "logsumexp",
     "mean", "mean.dim", "cumsum", "cumprod",
     "masked_scatter", "masked_scatter_", "masked_select_backward",
 } | (ADVANCED_INDEX.keys() - {"index.Tensor", "_unsafe_index.Tensor"}) | LOGICAL.keys() | {"equal"} | DIVISION.keys()
@@ -589,6 +625,8 @@ def dispatcher_source(schemas):
     lines = [
         "// Generated by scripts/operator_coverage.py --dispatcher. Do not edit.",
         "",
+        "use rutorch::TypedTensor;",
+        "",
         "pub(super) fn lookup(name: &str) -> Option<super::Kernel> {",
         "    match name {",
     ]
@@ -596,7 +634,7 @@ def dispatcher_source(schemas):
     # are absent from the packaged native YAML inventory.
     generated = {"add.Scalar_out": torch.ops.aten.add.Scalar_out._schema,
                  "sum.out": torch.ops.aten.sum.out._schema}
-    for name, variant in sorted(DISPATCHER_OPERATORS.items()):
+    for name, variant in sorted((DISPATCHER_OPERATORS | CHECKPOINT3_BATCH1_OPERATORS).items()):
         schema = schemas[name] if name in schemas else str(generated[name]).removeprefix("aten::")
         lines.append(f"        // {schema}")
         lines.append(f'        "aten::{name}" => Some(super::Kernel::{variant}),')

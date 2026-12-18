@@ -6,8 +6,16 @@ mod wire;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
-use rutorch::{no_grad, Device, ScalarValue, TypedTensor};
+use rutorch::{no_grad, DType, Device, ScalarValue, TypedTensor};
 use wire::{dtype, dtype_name, flag, join, list, message, optional, parse, scalar, scalar_text};
+
+type Unary = fn(&TypedTensor) -> rutorch::Result<TypedTensor>;
+type Binary = fn(&TypedTensor, &TypedTensor) -> rutorch::Result<TypedTensor>;
+type Scalar = fn(&TypedTensor, ScalarValue) -> rutorch::Result<TypedTensor>;
+type Reduce =
+    fn(&TypedTensor, Option<&[isize]>, bool, Option<DType>) -> rutorch::Result<TypedTensor>;
+type AxisReduce = fn(&TypedTensor, &[isize], bool) -> rutorch::Result<TypedTensor>;
+type TruthReduce = fn(&TypedTensor, Option<&[isize]>, bool) -> rutorch::Result<TypedTensor>;
 
 enum Kernel {
     Add,
@@ -21,24 +29,41 @@ enum Kernel {
     Contiguous,
     Copy,
     Detach,
+    EmptyStrided,
     Expand,
+    Factory(i64),
+    Full,
+    FullLike,
+    Like(i64),
     Matmul,
     MatmulOut,
+    Mean,
     Permute,
+    Prod,
+    ProdDim,
     Reshape,
     ResolveConj,
     Select,
     Slice,
+    Sub,
+    SubScalar,
     Sum,
     SumDims,
     SumDimsOut,
     SumOut,
     ToDType,
+    ToDevice,
     Transpose,
     TransposeInPlace,
     Unsqueeze,
     View,
     Zero,
+    Unary(Unary),
+    Binary(Binary),
+    Scalar(Scalar),
+    Reduce(Reduce),
+    AxisReduce(AxisReduce),
+    TruthReduce(TruthReduce),
 }
 
 enum DispatchOutput<'a> {
@@ -146,6 +171,39 @@ impl Session {
                 return Ok(DispatchOutput::Existing(destination));
             }
             (Kernel::Detach, [input]) => Ok(self.tensor(input)?.detach()),
+            (Kernel::Factory(fill), [shape, kind, device, tracked]) => TypedTensor::full(
+                &list(shape)?,
+                ScalarValue::Integer(fill),
+                dtype(kind)?,
+                parse(device)?,
+                flag(tracked)?,
+            ),
+            (Kernel::Full, [shape, fill, kind, device, tracked]) => TypedTensor::full(
+                &list(shape)?,
+                scalar(fill)?,
+                dtype(kind)?,
+                parse(device)?,
+                flag(tracked)?,
+            ),
+            (Kernel::EmptyStrided, [shape, strides, kind, device, tracked]) => {
+                TypedTensor::empty_strided(
+                    &list(shape)?,
+                    &list(strides)?,
+                    dtype(kind)?,
+                    parse(device)?,
+                    flag(tracked)?,
+                )
+            }
+            (Kernel::Like(fill), [input, kind, device, tracked]) => like(
+                self.tensor(input)?,
+                ScalarValue::Integer(fill),
+                kind,
+                device,
+                tracked,
+            )?,
+            (Kernel::FullLike, [input, fill, kind, device, tracked]) => {
+                like(self.tensor(input)?, scalar(fill)?, kind, device, tracked)?
+            }
             (Kernel::Expand, [input, shape]) => self.tensor(input)?.expand(&list(shape)?),
             (Kernel::Matmul, [left, right]) => self.tensor(left)?.matmul(self.tensor(right)?),
             (Kernel::MatmulOut, [left, right, destination]) => {
@@ -155,7 +213,16 @@ impl Session {
                         .map_err(message)
                 });
             }
+            (Kernel::Mean, [input, kind @ ..]) => {
+                self.tensor(input)?
+                    .mean_dims(None, false, optional_dtype(kind)?)
+            }
             (Kernel::Permute, [input, dims]) => self.tensor(input)?.permute(&list(dims)?),
+            (Kernel::Prod, [input, kind @ ..]) => self.tensor(input)?.prod(optional_dtype(kind)?),
+            (Kernel::ProdDim, [input, dim, keepdim, kind @ ..]) => {
+                self.tensor(input)?
+                    .prod_dim(parse(dim)?, flag(keepdim)?, optional_dtype(kind)?)
+            }
             (Kernel::Reshape, [input, dims]) => self.tensor(input)?.reshape_inferred(&list(dims)?),
             (Kernel::Select, [input, dim, index]) => {
                 self.tensor(input)?.select(parse(dim)?, parse(index)?)
@@ -166,6 +233,12 @@ impl Session {
                 optional(end, parse)?,
                 parse(step)?,
             ),
+            (Kernel::Sub, [left, right, scale @ ..]) => self
+                .tensor(left)?
+                .sub_scaled(self.tensor(right)?, alpha(scale)?),
+            (Kernel::SubScalar, [left, right, scale @ ..]) => {
+                self.tensor(left)?.sub_scalar(scalar(right)?, alpha(scale)?)
+            }
             (Kernel::Sum, [input]) => self.tensor(input)?.sum(),
             (Kernel::Sum, [input, kind]) => {
                 self.tensor(input)?
@@ -195,7 +268,13 @@ impl Session {
                         .map_err(message)
                 });
             }
-            (Kernel::ToDType, [input, kind]) => self.tensor(input)?.to_dtype(dtype(kind)?),
+            (Kernel::ToDType, [input, kind]) => return self.convert(input, kind, None, false),
+            (Kernel::ToDType, [input, kind, copy]) => {
+                return self.convert(input, kind, None, flag(copy)?)
+            }
+            (Kernel::ToDevice, [input, device, kind, copy]) => {
+                return self.convert(input, kind, Some(parse(device)?), flag(copy)?)
+            }
             (Kernel::Transpose, [input, first, second]) => {
                 self.tensor(input)?.transpose(parse(first)?, parse(second)?)
             }
@@ -211,9 +290,49 @@ impl Session {
                 self.tensor(input)?.zero_().map_err(message)?;
                 return Ok(DispatchOutput::Existing(input));
             }
+            (Kernel::Unary(apply), [input]) => apply(self.tensor(input)?),
+            (Kernel::Binary(apply), [left, right]) => {
+                apply(self.tensor(left)?, self.tensor(right)?)
+            }
+            (Kernel::Scalar(apply), [left, right]) => apply(self.tensor(left)?, scalar(right)?),
+            (Kernel::Reduce(apply), [input, dims, keepdim, kind @ ..]) => apply(
+                self.tensor(input)?,
+                Some(&list(dims)?),
+                flag(keepdim)?,
+                optional_dtype(kind)?,
+            ),
+            (Kernel::AxisReduce(apply), [input, dims, keepdim]) => {
+                apply(self.tensor(input)?, &list(dims)?, flag(keepdim)?)
+            }
+            (Kernel::TruthReduce(apply), [input, dims, keepdim]) => {
+                apply(self.tensor(input)?, Some(&list(dims)?), flag(keepdim)?)
+            }
             _ => return Err("invalid operator arguments".into()),
         };
         result.map(DispatchOutput::New).map_err(message)
+    }
+
+    fn convert<'a>(
+        &self,
+        id: &'a str,
+        kind: &str,
+        device: Option<Device>,
+        copy: bool,
+    ) -> Result<DispatchOutput<'a>, String> {
+        let input = self.tensor(id)?;
+        let kind = optional(kind, dtype)?.unwrap_or_else(|| input.dtype());
+        let device = device.unwrap_or_else(|| input.device());
+        if input.dtype() == kind && input.device() == device {
+            return Ok(if copy {
+                DispatchOutput::New(input.clone_tensor())
+            } else {
+                DispatchOutput::Existing(id)
+            });
+        }
+        input
+            .to_device_dtype(device, kind)
+            .map(DispatchOutput::New)
+            .map_err(message)
     }
 
     fn output<'a>(
@@ -325,6 +444,18 @@ impl Session {
             _ => Err("invalid command".into()),
         }
     }
+}
+
+fn like(
+    input: &TypedTensor,
+    fill: ScalarValue,
+    kind: &str,
+    device: &str,
+    tracked: &str,
+) -> Result<rutorch::Result<TypedTensor>, String> {
+    let kind = optional(kind, dtype)?.unwrap_or_else(|| input.dtype());
+    let device = optional(device, parse)?.unwrap_or_else(|| input.device());
+    Ok(input.full_like(fill, kind, device, flag(tracked)?))
 }
 
 fn description(id: impl std::fmt::Display, tensor: &TypedTensor) -> String {

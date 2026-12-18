@@ -51,6 +51,19 @@ def _flatten(value):
     return (len(value), *first), values
 
 
+def _unary(name):
+    def apply(tensor):
+        return tensor._call(name)
+    return apply
+
+
+def _pointwise(name):
+    def apply(tensor, other):
+        overload = "Tensor" if isinstance(other, Tensor) else "Scalar"
+        return tensor._call(f"{name}.{overload}", other)
+    return apply
+
+
 class Tensor:
     def __init__(self, runtime, handle):
         self._runtime = runtime
@@ -221,8 +234,12 @@ class Tensor:
     def detach(self):
         return self._call("detach")
 
-    def to(self, dtype):
-        return self._call("to.dtype", dtype)
+    def to(self, dtype=None, *, device=None, copy=False):
+        if device is None and dtype is not None and Device(str(dtype)).type in ("cpu", "meta", "cuda", "mps"):
+            device, dtype = dtype, None
+        if device is None:
+            return self._call("to.dtype", dtype, copy)
+        return self._call("to.device", device, dtype, copy)
 
     def bool(self):
         return self.to("bool")
@@ -247,6 +264,32 @@ class Tensor:
         overload = "Tensor" if isinstance(other, Tensor) else "Scalar"
         return self._call("add_." + overload, other, alpha)
 
+    def sub(self, other, *, alpha=1):
+        return self._runtime.sub(self, other, alpha=alpha)
+
+    __sub__ = sub
+    mul = __mul__ = _pointwise("mul")
+    div = __truediv__ = _pointwise("div")
+    eq = _pointwise("eq")
+    ne = _pointwise("ne")
+    lt = _pointwise("lt")
+    le = _pointwise("le")
+    gt = _pointwise("gt")
+    ge = _pointwise("ge")
+    exp = _unary("exp")
+    log = _unary("log")
+    sqrt = _unary("sqrt")
+    square = _unary("square")
+    sigmoid = _unary("sigmoid")
+    tanh = _unary("tanh")
+    isnan = _unary("isnan")
+    isinf = _unary("isinf")
+    isfinite = _unary("isfinite")
+    signbit = _unary("signbit")
+    logical_not = _unary("logical_not")
+    min = _unary("min")
+    max = _unary("max")
+
     def matmul(self, other):
         return self._runtime.matmul(self, other)
 
@@ -254,6 +297,22 @@ class Tensor:
 
     def sum(self, dim=None, keepdim=False, *, dtype=None):
         return self._runtime.sum(self, dim, keepdim, dtype=dtype)
+
+    def mean(self, dim=None, keepdim=False, *, dtype=None):
+        if dim is None and not keepdim:
+            return self._call("mean", dtype)
+        return self._call("mean.dim", _dimensions(dim), keepdim, dtype)
+
+    def prod(self, dim=None, keepdim=False, *, dtype=None):
+        if dim is None:
+            return self._call("prod", dtype)
+        return self._call("prod.dim_int", dim, keepdim, dtype)
+
+    def all(self, dim=None, keepdim=False):
+        return self._call("all") if dim is None else self._call("all.dims", _dimensions(dim), keepdim)
+
+    def any(self, dim=None, keepdim=False):
+        return self._call("any") if dim is None else self._call("any.dims", _dimensions(dim), keepdim)
 
     def backward(self, gradient=None, *, retain_graph=False):
         self._handle.backward(None if gradient is None else gradient._handle, retain_graph=retain_graph)
@@ -323,20 +382,35 @@ class Runtime:
         return Tensor(self, self.session.tensor(values, shape, dtype=dtype, device=device,
                                                 requires_grad=requires_grad))
 
-    def full(self, shape, value, *, dtype="float32", device="cpu", requires_grad=False):
-        return Tensor(self, self.session.full(shape, value, dtype=dtype, device=device,
-                                              requires_grad=requires_grad))
+    def full(self, shape, value, *, dtype=None, device="cpu", requires_grad=False):
+        if dtype is None:
+            dtype = {bool: self.bool, int: self.int64, float: self.float32,
+                     complex: self.complex64}.get(type(value), self.float32)
+        return self.call("full", shape, value, dtype, device, requires_grad)
 
-    def empty(self, *shape, **options):
-        return self.full(_shape(shape), 0, **options)
+    def empty(self, *shape, dtype="float32", device="cpu", requires_grad=False):
+        return self.call("empty.memory_format", _shape(shape), dtype, device, requires_grad)
 
-    zeros = empty
+    def zeros(self, *shape, dtype="float32", device="cpu", requires_grad=False):
+        return self.call("zeros", _shape(shape), dtype, device, requires_grad)
 
-    def ones(self, *shape, **options):
-        return self.full(_shape(shape), 1, **options)
+    def ones(self, *shape, dtype="float32", device="cpu", requires_grad=False):
+        return self.call("ones", _shape(shape), dtype, device, requires_grad)
 
-    def empty_like(self, tensor):
-        return self.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+    def empty_strided(self, shape, strides, *, dtype="float32", device="cpu", requires_grad=False):
+        return self.call("empty_strided", shape, strides, dtype, device, requires_grad)
+
+    def empty_like(self, tensor, *, dtype=None, device=None, requires_grad=False):
+        return self.call("empty_like", tensor, dtype, device, requires_grad)
+
+    def zeros_like(self, tensor, *, dtype=None, device=None, requires_grad=False):
+        return self.call("zeros_like", tensor, dtype, device, requires_grad)
+
+    def ones_like(self, tensor, *, dtype=None, device=None, requires_grad=False):
+        return self.call("ones_like", tensor, dtype, device, requires_grad)
+
+    def full_like(self, tensor, value, *, dtype=None, device=None, requires_grad=False):
+        return self.call("full_like", tensor, value, dtype, device, requires_grad)
 
     def _random_tensor(self, shape, draw, dtype, device, requires_grad):
         if Device(device).type == "meta":
@@ -376,6 +450,16 @@ class Runtime:
             return self.call("add.Scalar" if scalar else "add.Tensor", left, right, alpha)
         return self._out("add.Scalar_out" if scalar else "add.out", (left, right, out, alpha), out)
 
+    def sub(self, left, right, *, alpha=1):
+        overload = "Tensor" if isinstance(right, Tensor) else "Scalar"
+        return self.call(f"sub.{overload}", left, right, alpha)
+
+    def mul(self, left, right):
+        return left.mul(right)
+
+    def div(self, left, right):
+        return left.div(right)
+
     def matmul(self, left, right, *, out=None):
         if out is None:
             return self.call("matmul", left, right)
@@ -386,10 +470,14 @@ class Runtime:
             if out is None:
                 return self.call("sum", tensor, dtype)
             return self._out("sum.out", (tensor, out, dtype), out)
-        dims = (dim,) if isinstance(dim, int) else (() if dim is None else dim)
+        dims = _dimensions(dim)
         if out is None:
             return self.call("sum.dim_IntList", tensor, dims, keepdim, dtype)
         return self._out("sum.IntList_out", (tensor, dims, keepdim, out, dtype), out)
+
+
+def _dimensions(dim):
+    return (dim,) if isinstance(dim, int) else (() if dim is None else dim)
 
 
 class _Autograd:

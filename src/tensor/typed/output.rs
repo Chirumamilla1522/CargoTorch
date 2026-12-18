@@ -61,6 +61,40 @@ impl TypedTensor {
         Ok(output.add_gradient(self, other, alpha))
     }
 
+    pub fn sub_scaled(&self, other: &Self, alpha: ScalarValue) -> Result<Self> {
+        let device = self.common_device(other, true)?;
+        let dtype = self.result_type(other);
+        if device == Device::Cpu && (self.dtype() == DType::Bool || other.dtype() == DType::Bool) {
+            return Err(Error::InvalidArgument(
+                "subtraction does not support boolean tensors",
+            ));
+        }
+        if device == Device::Cpu || !matches!(alpha, ScalarValue::Bool(_)) {
+            check_alpha_kind(alpha, dtype)?;
+        }
+        let negated = match alpha {
+            ScalarValue::Bool(value) => ScalarValue::Integer(-i64::from(value)),
+            ScalarValue::Integer(value) => ScalarValue::Integer(value.wrapping_neg()),
+            ScalarValue::Float(value) => ScalarValue::Float(-value),
+            ScalarValue::Complex { re, im } => ScalarValue::Complex { re: -re, im: -im },
+        };
+        if device == Device::Meta {
+            let result = MetaTensor::binary(self, other, dtype, Binary::Sub)?;
+            return Ok(Self::from(result).add_gradient(self, other, negated));
+        }
+        // ATen evaluates subtraction with the negated scale, including its bounds check.
+        self.add_scaled(other, negated)
+    }
+
+    pub fn sub_scalar(&self, other: ScalarValue, alpha: ScalarValue) -> Result<Self> {
+        if !self.is_meta() && matches!(other, ScalarValue::Bool(_)) {
+            return Err(Error::InvalidArgument(
+                "subtraction does not support boolean scalars",
+            ));
+        }
+        self.sub_scaled(&self.add_scalar_operand(other)?, alpha)
+    }
+
     /// Adds a wrapped scalar, with promotion based on both scalar category and tensor rank.
     pub fn add_scalar(&self, other: ScalarValue, alpha: ScalarValue) -> Result<Self> {
         self.add_scaled(&self.add_scalar_operand(other)?, alpha)
@@ -279,6 +313,11 @@ fn check_cast(from: DType, to: DType) -> Result<()> {
 }
 
 fn check_alpha(alpha: ScalarValue, dtype: DType) -> Result<()> {
+    check_alpha_kind(alpha, dtype)?;
+    validate_scalar(alpha, dtype)
+}
+
+fn check_alpha_kind(alpha: ScalarValue, dtype: DType) -> Result<()> {
     match alpha {
         ScalarValue::Bool(_) if dtype != DType::Bool => Err(Error::InvalidArgument(
             "Boolean alpha only supported for Boolean results.",
@@ -291,6 +330,6 @@ fn check_alpha(alpha: ScalarValue, dtype: DType) -> Result<()> {
         ScalarValue::Complex { .. } if !dtype.is_complex() => Err(Error::InvalidArgument(
             "For non-complex input tensors, argument alpha must not be a complex number.",
         )),
-        _ => validate_scalar(alpha, dtype),
+        _ => Ok(()),
     }
 }

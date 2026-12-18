@@ -336,6 +336,18 @@ impl TypedTensor {
         Self::allocate(layout, len, dtype, device, value, requires_grad)
     }
 
+    /// Allocates independent storage using the dense stride order of the source.
+    pub fn full_like(
+        &self,
+        value: ScalarValue,
+        dtype: DType,
+        device: Device,
+        requires_grad: bool,
+    ) -> Result<Self> {
+        let layout = self.layout().preserved_dense();
+        Self::allocate(layout, self.numel(), dtype, device, value, requires_grad)
+    }
+
     pub fn device(&self) -> Device {
         if self.is_meta() {
             Device::Meta
@@ -629,6 +641,10 @@ impl TypedTensor {
 
     pub fn mul(&self, other: &Self) -> Result<Self> {
         self.binary(other, Binary::Mul)
+    }
+
+    pub fn mul_scalar(&self, other: ScalarValue) -> Result<Self> {
+        self.mul(&self.wrapped_pointwise_scalar(other)?)
     }
 
     pub fn div(&self, other: &Self) -> Result<Self> {

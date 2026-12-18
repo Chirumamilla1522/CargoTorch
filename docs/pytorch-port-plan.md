@@ -110,6 +110,21 @@ python3 tests/checkpoint2_upstream.py --report target/checkpoint2/upstream.json
 
 **Exit check.** Every CPU and Meta combination in the release matrix has a verified result or a verified matching rejection. Existing XOR and MNIST results remain regression checks alongside upstream tests.
 
+### Batch 1 CPU and Meta evidence
+
+Batch 1 adds 59 ATen overloads to the generated dispatcher, bringing it to 88. The Rust-only suite requires a successful dispatch for every new overload and compares the results with PyTorch 2.9.0.
+
+- Factories and conversion cover default allocation, explicit strides, like factories, dtype conversion, copy and alias behavior, and CPU-to-Meta transfers. CPU `empty` checks metadata because the reference leaves its values unspecified.
+- Pointwise tests cover arithmetic promotion, scalar and tensor comparisons, broadcasted operations, NaN and infinity classification, and a first-order backward pass.
+- Reduction tests cover dimension and dtype overrides, empty inputs, and output shapes on Meta. The batch covers the registered strided overloads and tested combinations in `tests/checkpoint3_batch1.py`.
+
+GitHub Actions publishes the case results and dispatch traces as `checkpoint3-batch1`. To run it locally, build the dispatcher as above, create the report directory, and run the batch suite.
+
+```sh
+mkdir -p target/checkpoint3/batch1
+python3 tests/checkpoint3_batch1.py --report target/checkpoint3/batch1/parity.json
+```
+
 ## Checkpoint 4 — Bring up accelerator backends
 
 - [ ] Establish allocation, transfers, stream and event ordering, synchronization, and device error handling for each accelerator in the release matrix.
